@@ -118,7 +118,7 @@ export class MockHermesClient implements ChatClient {
         const choice = await new Promise<ApprovalChoice>((resolve) => {
           this.approvals.set(runId, resolve);
           emit({ type: "approval", approval: { runId, requestId: "demo-approval", generation: 1, title: "Run a terminal command",
-            detail: "sudo rm /var/log/*.gz   # 37 files, 412 MB" } });
+            detail: "sudo rm /var/log/*.gz   # 37 files, 412 MB", choices: ["once", "session", "always", "deny"] } });
         });
         this.approvals.delete(runId);
         if (cancelled) return;

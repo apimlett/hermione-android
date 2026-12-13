@@ -6,15 +6,15 @@
 import { ShieldQuestion } from "lucide-react-native";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
-import type { Approval } from "../chat-model";
+import { type Approval, type ApprovalChoice, CHOICE_LABELS, offeredChoices } from "../chat-model";
 import { tapHaptic } from "./haptics";
 import { colors, font, radii, type } from "./theme";
 
 type Choice = string;
 
-/** Shows exactly what will run (the full command or target), then Deny / Edit / Allow, plus
- *  "Allow for this chat" and "Always allow" (Hermes adds it to the allowlist). Edit denies the call and
- *  puts the command in the composer so you can say what to do instead. */
+/** Shows exactly what will run (the full command or target), then only the answers Hermes offers for
+ *  this prompt: Deny / Edit / Allow, plus "Allow for this chat" and "Always allow" when listed. Edit
+ *  denies the call and puts the command in the composer so you can say what to do instead. */
 export function ApprovalCard({ approval, respond, onEdit }: { approval: Approval; respond: (c: Choice) => Promise<void>; onEdit?: (detail: string) => void }) {
   const [sending, setSending] = useState<Choice | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -43,6 +43,8 @@ export function ApprovalCard({ approval, respond, onEdit }: { approval: Approval
     </View>
   );
 
+  const offered = offeredChoices(approval);
+  const has = (c: ApprovalChoice) => offered.includes(c);
   return (
     <View accessibilityRole="alert" style={{ marginTop: 4, padding: 16, gap: 12, borderRadius: radii.card, backgroundColor: colors.approvalSurface, borderWidth: 1, borderColor: colors.warning, shadowColor: colors.warning, shadowOpacity: 0.08, shadowRadius: 12, shadowOffset: { width: 0, height: 3 }, elevation: 2 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -55,20 +57,23 @@ export function ApprovalCard({ approval, respond, onEdit }: { approval: Approval
         <Text style={type.title}>{approval.title}</Text>
         <Text style={type.bodySm}>The run is paused. Nothing happens until you choose.</Text>
       </View>
-      {approval.detail ? (
+      {approval.detail && approval.detail !== approval.title ? (
         <View style={{ paddingHorizontal: 12, paddingVertical: 10, borderRadius: radii.inset, backgroundColor: colors.approvalDetail, borderWidth: 1, borderColor: colors.border }}>
           <Text selectable style={{ fontFamily: font.mono, fontSize: 13, lineHeight: 19, color: colors.text }}>{approval.detail}</Text>
         </View>
       ) : null}
+      {/* Only the choices Hermes listed for this prompt: it refuses any other (400 invalid_params). */}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        <ChoiceButton label="Deny" busy={sending === "deny"} disabled={busy} onPress={() => answer("deny")} />
-        {onEdit ? <ChoiceButton label="Edit" busy={false} disabled={busy} onPress={() => { void answer("deny"); onEdit(approval.detail ?? approval.title); }} /> : null}
-        <ChoiceButton label="Allow" primary busy={sending === "once"} disabled={busy} onPress={() => answer("once")} />
+        {has("deny") ? <ChoiceButton label={CHOICE_LABELS.deny} busy={sending === "deny"} disabled={busy} onPress={() => answer("deny")} /> : null}
+        {onEdit && has("deny") ? <ChoiceButton label="Edit" busy={false} disabled={busy} onPress={() => { void answer("deny"); onEdit(approval.detail ?? approval.title); }} /> : null}
+        {has("once") ? <ChoiceButton label={CHOICE_LABELS.once} primary busy={sending === "once"} disabled={busy} onPress={() => answer("once")} /> : null}
       </View>
-      <View style={{ flexDirection: "row", gap: 8, justifyContent: "center" }}>
-        <LinkChoice label="Allow for this chat" busy={sending === "session"} disabled={busy} onPress={() => answer("session")} />
-        <LinkChoice label="Always allow" busy={sending === "always"} disabled={busy} onPress={() => answer("always")} />
-      </View>
+      {has("session") || has("always") ? (
+        <View style={{ flexDirection: "row", gap: 8, justifyContent: "center" }}>
+          {has("session") ? <LinkChoice label={CHOICE_LABELS.session} busy={sending === "session"} disabled={busy} onPress={() => answer("session")} /> : null}
+          {has("always") ? <LinkChoice label={CHOICE_LABELS.always} busy={sending === "always"} disabled={busy} onPress={() => answer("always")} /> : null}
+        </View>
+      ) : null}
       {failed ? <Text accessibilityLiveRegion="polite" style={[type.bodySm, { color: colors.danger }]}>Hermes didn't get that answer: {failed}. The run is still waiting; try again.</Text> : null}
     </View>
   );

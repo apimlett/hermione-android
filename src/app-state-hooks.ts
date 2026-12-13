@@ -27,7 +27,8 @@ export type Ctx = {
   commandReply: (bot: Bot, typed: string, answer: string) => void;
   setDraft: (botId: string, text: string) => void;
   stop: (bot: Bot) => void;
-  approve: (bot: Bot, turnId: string, choice: string) => Promise<void>;
+  /** requestId: the prompt a notification answered, used when the card sits on a later segment. */
+  approve: (bot: Bot, turnId: string, choice: string, requestId?: string) => Promise<void>;
   react: (messageId: string, emoji: string | null) => void;
   save: (c: HermesConfig) => Promise<void>;
   primaryId: string | undefined;

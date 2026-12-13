@@ -7,8 +7,8 @@ const app=JSON.parse(readFileSync(new URL('../app.json',import.meta.url),'utf8')
 test('POC has its own Android identity and version',()=>{
  assert.equal(app.name,'Hermione POC');
  assert.equal(app.android.package,'com.example.hermione.poc');
- assert.equal(app.version,'0.1.1');
- assert.equal(app.android.versionCode,2);
+ assert.equal(app.version,'0.1.2');
+ assert.equal(app.android.versionCode,3);
 });
 test('Android application ID can be overridden locally',()=>{
  const saved=process.env.HERMIONE_ANDROID_PACKAGE;

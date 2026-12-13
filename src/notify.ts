@@ -91,10 +91,19 @@ export const notifyApproval = (bot: Bot, turnId: string, a: Approval) => {
   const p = getPrefs();
   if (!shouldNotify(p, bot.id, "approval")) return;
   return post({ title: `${bot.name} needs your OK`, body: p.hidePreviews ? "Open Hermes to review it" : [a.title, a.detail].filter(Boolean).join(": ").slice(0, 220),
-    categoryIdentifier: APPROVAL, data: { botId: bot.id, turnId, approval: true } }, `approval-${bot.id}-${turnId}`);
+    categoryIdentifier: APPROVAL, data: { botId: bot.id, turnId, requestId: a.requestId, approval: true } }, approvalNotificationId(bot.id, a.requestId));
 };
 
-export type NotificationTap = { botId: string; turnId?: string; choice?: "once" | "deny" };
+// Keyed by the prompt, not the turn: a reply split into segments has several turn ids.
+const approvalNotificationId = (botId: string, requestId: string) => `approval-${botId}-${requestId}`;
+
+/** Removes a prompt's "needs your OK" notification once it's answered (here or elsewhere). */
+export const dismissApproval = (bot: Bot, requestId: string) => {
+  if (Platform.OS === "web") return;
+  void Notifications.dismissNotificationAsync(approvalNotificationId(bot.id, requestId)).catch(() => {});
+};
+
+export type NotificationTap = { botId: string; turnId?: string; requestId?: string; choice?: "once" | "deny" };
 
 /** Taps and button presses. `choice` is set when Allow once / Deny was pressed on an approval. */
 export function onNotificationTap(handle: (t: NotificationTap, dismiss: () => void) => void): () => void {
@@ -105,7 +114,7 @@ export function onNotificationTap(handle: (t: NotificationTap, dismiss: () => vo
     if (typeof d.botId !== "string") return;
     const choice = r.actionIdentifier === "once" || r.actionIdentifier === "deny" ? r.actionIdentifier : undefined;
     const id = r.notification.request.identifier;
-    handle({ botId: d.botId, turnId: d.turnId, choice }, () => { void Notifications.dismissNotificationAsync(id).catch(() => {}); });
+    handle({ botId: d.botId, turnId: d.turnId, requestId: typeof d.requestId === "string" ? d.requestId : undefined, choice }, () => { void Notifications.dismissNotificationAsync(id).catch(() => {}); });
     void Notifications.clearLastNotificationResponseAsync().catch(() => {});
   };
   try {

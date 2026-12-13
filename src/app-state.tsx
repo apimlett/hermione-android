@@ -3,8 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { type Backend, type Bot, CommandError, type CommandResult } from "./backend";
 import { AppState } from "react-native";
 import { buildInput, canSteer, runningTurn } from "./chat-tools";
-import { notifyApproval, notifyDone } from "./notify";
-import { type AssistantTurn, applyStream, initialTurn, type HistoryMessage, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
+import { dismissApproval, notifyApproval, notifyDone } from "./notify";
+import { type AssistantTurn, applyStream, CHOICE_LABELS, initialTurn, type HistoryMessage, offeredChoices, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
 import type { StreamHandle } from "./hermes";
 import { newRunKey } from "./run-stream";
 import { doneHaptic } from "./ui/haptics";
@@ -134,6 +134,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       aborts.current[bot.id] = backend.chat(bot).streamTurn(sid, input, (a) => {
         if (ended) return;
         if (a.type === "approval" && a.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, aid, a.approval);
+        // Answered here or on another surface: a leftover "needs your OK" notification would only fail when tapped.
+        if (a.type === "settled") dismissApproval?.(bot, a.requestId);
         if (a.type === "delta") acc += a.text;
         if (a.type === "final" && a.text) acc = a.text;
         if (a.type === "done") {
@@ -203,8 +205,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await backend.chat(bot).steer(running.runId!, text);
     patchTurn(bot.id, running.id, (t) => (t.role === "assistant" ? { ...t, steers: [...(t.steers ?? []), text] } : t));
   }, [backend, patchTurn]);
-  const approve = useCallback(async (bot: Bot, turnId: string, choice: string) => {
-    const t = chats()[bot.id]?.turns.find((x): x is AssistantTurn => x.id === turnId && x.role === "assistant");
+  const approve = useCallback(async (bot: Bot, turnId: string, choice: string, requestId?: string) => {
+    // A notification knows the reply's first turn id; the card may sit on a later segment, so fall
+    // back to the turn whose pending prompt matches the notification's request id.
+    const turns = chats()[bot.id]?.turns ?? [];
+    const isA = (x: Turn): x is AssistantTurn => x.role === "assistant";
+    const t = turns.find((x): x is AssistantTurn => isA(x) && x.id === turnId && (!requestId || x.approval?.requestId === requestId))
+      ?? (requestId ? turns.find((x): x is AssistantTurn => isA(x) && x.approval?.requestId === requestId) : undefined);
+    if (t) turnId = t.id;
     if (!backend || !t?.approval?.runId) throw new Error("This approval can't be answered from the phone yet.");
     const submitted = t.approval;
     const client = backend.chat(bot);
@@ -212,9 +220,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!client.clarify) throw new Error("This server can't accept clarification answers from the phone yet.");
       await client.clarify(submitted.runId!, submitted.requestId, submitted.generation, choice);
     } else {
-      if (!["once", "session", "always", "deny"].includes(choice)) throw new Error("Invalid approval choice");
+      const offered = offeredChoices(submitted);
+      if (!offered.includes(choice as ApprovalChoice)) {
+        // Hermes refuses an unlisted choice (400 invalid_params), so don't send it at all.
+        throw new Error(`This request can only be answered with ${offered.map((c) => CHOICE_LABELS[c]).join(" or ")}.`);
+      }
       await client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
     }
+    dismissApproval?.(bot, submitted.requestId);
     patchTurn(bot.id, turnId, (x) => x.approval && x.approval.runId === submitted.runId
       && x.approval.requestId === submitted.requestId
       && x.approval.generation === submitted.generation

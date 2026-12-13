@@ -67,7 +67,11 @@ function NotificationTaps() {
     const bot = bots.find((b) => b.id === t.botId);
     if (!bot) return;
     dismiss();
-    if (t.choice && t.turnId) { void approve(bot, t.turnId, t.choice).catch(() => {}); return; }
+    if (t.choice && t.turnId) {
+      // If Hermes doesn't take the answer, open the chat so the still-waiting card is visible.
+      void approve(bot, t.turnId, t.choice, t.requestId).catch(() => router.push(`/bot/${bot.id}`));
+      return;
+    }
     clearBotNotifications(bot.id);
     router.push(`/bot/${bot.id}`);
   }), [bots, approve]);

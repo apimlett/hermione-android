@@ -3,7 +3,7 @@
     "name": "Hermione POC",
     "slug": "hermione-poc",
     "scheme": "hermione-poc",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "updates": { "enabled": false },
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
@@ -14,7 +14,7 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#09090b"
       },
-      "versionCode": 2,
+      "versionCode": 3,
       "allowBackup": false,
       "permissions": [
         "android.permission.RECORD_AUDIO",

@@ -1,7 +1,23 @@
 // Local Hermes chat types + a pure reducer for one streamed assistant turn (unit-tested).
 export type Step = { id: string; tool: string; status: "running" | "completed" | "failed"; preview?: string; result?: string };
-/** Hermes /v1/runs/{id}/approval choices ("session"/"always" are refused in shared rooms). */
+/** Hermes /v1/runs/{id}/approval choices. Each prompt lists the ones it accepts (`choices`): protected
+ *  instruction files and file edits accept only once/deny, and Hermes refuses any other with 400
+ *  invalid_params (gateway/session_pending_controls.py). Offer and send only what the prompt lists. */
 export type ApprovalChoice = "once" | "session" | "always" | "deny";
+export const APPROVAL_CHOICES: readonly ApprovalChoice[] = ["once", "session", "always", "deny"];
+/** A prompt that doesn't list its choices gets the two every approval accepts. */
+export const SAFE_APPROVAL_CHOICES: readonly ApprovalChoice[] = ["once", "deny"];
+export function approvalChoices(raw: unknown): ApprovalChoice[] {
+  if (!Array.isArray(raw)) return [...SAFE_APPROVAL_CHOICES];
+  const known = APPROVAL_CHOICES.filter((c) => raw.includes(c));
+  // An empty or all-unfamiliar list (e.g. a future alias) must not leave a card with no answers.
+  return known.length ? known : [...SAFE_APPROVAL_CHOICES];
+}
+/** The choices an approval card may offer (clarifications are free-form and not covered here). */
+export const offeredChoices = (a: Pick<Approval, "choices">): ApprovalChoice[] => approvalChoices(a.choices);
+/** User-facing names for the approval answers, shared by the card and refusal messages. */
+export const CHOICE_LABELS: Record<ApprovalChoice, string> = {
+  once: "Allow", session: "Allow for this chat", always: "Always allow", deny: "Deny" };
 export type Approval = { runId?: string; requestId: string; generation: number; title: string; detail?: string;
   kind?: "clarify"; choices?: string[]; multiSelect?: boolean };
 // "queued": the profile's Bot Chat is busy in another client; the reply lands in the history later.
@@ -60,6 +76,8 @@ export type TurnAction =
   | { type: "interim"; text: string; alreadyStreamed: boolean }
   | { type: "tool"; phase: "started" | "completed" | "failed"; tool: string; preview?: string }
   | { type: "approval"; approval: Approval }
+  /** The prompt was answered (here or on another surface, e.g. Desktop or the Webapp). */
+  | { type: "settled"; requestId: string; generation: number }
   | { type: "run"; runId: string }
   | { type: "thought"; text: string }
   | { type: "reconnecting" } | { type: "reconnected" }
@@ -83,6 +101,9 @@ export function reduce(t: AssistantTurn, a: TurnAction): AssistantTurn {
       return t.reconnecting ? { ...t, reconnecting: false } : t;
     case "approval":
       return { ...t, approval: { ...a.approval, runId: a.approval.runId ?? t.runId } };
+    case "settled":
+      return t.approval && t.approval.requestId === a.requestId && t.approval.generation === a.generation
+        ? { ...t, approval: undefined } : t;
     case "tool": {
       if (a.phase === "started")
         return { ...t, steps: [...t.steps, { id: `${t.steps.length}`, tool: a.tool, status: "running", preview: a.preview }] };
@@ -120,6 +141,11 @@ export function applyStream(turns: Turn[], anchorId: string, actions: TurnAction
   const seal = (i: number, text: string): AssistantTurn =>
     ({ ...out[i], ...(text ? { text } : {}), status: "completed", note: true, thought: undefined, reconnecting: false });
   for (const a of actions) {
+    if (a.type === "settled") {
+      // The answered prompt may sit on an earlier, already sealed segment of this reply.
+      for (let i = 0; i < out.length; i++) out[i] = reduce(out[i], a);
+      continue;
+    }
     if (a.type !== "interim") {
       if (a.type === "tool" && a.phase === "started" && out[open].text.trim()) {
         const cur = out[open];
@@ -176,9 +202,16 @@ export function toAction(event: string, raw: string): TurnAction[] {
   }
   else if (event.startsWith("approval.request")) {
     const requestId = s("request_id", "prompt_id", "id");
+    // First non-blank string: canonical prompts send description "" when there is none.
+    const ne = (...k: string[]) => k.map((x) => d?.[x]).find((v) => typeof v === "string" && v.trim()) as string | undefined;
+    // `kind` is the literal "approval" on the canonical path: never use it as the card title.
     if (requestId)
       out.push({ type: "approval", approval: { runId, requestId, generation: Number(d?.execution_generation ?? 0),
-        title: s("title", "tool", "kind") ?? "Approval needed", detail: s("command", "description", "preview", "reason") } });
+        title: ne("title", "tool") ?? ne("description") ?? "Approval needed",
+        detail: ne("command", "description", "preview", "reason"), choices: approvalChoices(d?.choices) } });
+  } else if (event === "approval.settled" || event === "clarify.settled") {
+    const requestId = s("request_id", "prompt_id", "id");
+    if (requestId) out.push({ type: "settled", requestId, generation: Number(d?.execution_generation ?? 0) });
   } else if (/^run\.(completed|failed|cancelled)$/.test(event)) {
     // /v1/runs: run.completed carries the final `output` (authoritative over the streamed deltas).
     if (event === "run.completed" && s("output")) out.push({ type: "final", text: s("output")! });
