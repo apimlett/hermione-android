@@ -144,3 +144,30 @@ test('a slow snapshot requested before a prompt arrived does not clear that prom
     assert.equal(o.actions.filter(a => a.type === 'settled').length, 1);
   } finally { o.handle(); }
 });
+test('a snapshot requested before a prompt was answered does not bring the card back', async () => {
+  const o = liveObserver();
+  try {
+    await pause();
+    o.send('approval.request', approval); await pause();
+    let release;
+    o.replyNext(() => new Promise(r => { release = () => r(json({ status: 'waiting_for_approval', pending_controls: [approval] })); }));
+    o.handle.nudge(); await pause();                 // status check in flight, still lists the prompt
+    o.send('approval.settled', { prompt_id: 'prompt-7', execution_generation: 7 }); await pause();
+    const before = o.actions.filter(a => a.type === 'approval').length;
+    release(); await pause();                        // the stale snapshot lands after the answer
+    assert.equal(o.actions.filter(a => a.type === 'approval').length, before, 'stale snapshot must not re-show it');
+    o.replyNext(() => json({ status: 'waiting_for_approval', pending_controls: [approval] }));
+    o.handle.nudge(); await pause();                 // a fresh snapshot that genuinely lists it does show it
+    assert.equal(o.actions.filter(a => a.type === 'approval').length, before + 1);
+  } finally { o.handle(); }
+});
+test('a re-issued prompt with a new generation settles with its latest generation', async () => {
+  const o = liveObserver();
+  try {
+    await pause();
+    o.send('approval.request', approval); await pause();
+    o.send('approval.request', { ...approval, execution_generation: 8 }); await pause();
+    o.handle.nudge(); await pause();                 // gone from a fresh snapshot
+    assert.deepEqual(o.actions.filter(a => a.type === 'settled'), [{ type: 'settled', requestId: 'prompt-7', generation: 8 }]);
+  } finally { o.handle(); }
+});

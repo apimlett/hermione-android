@@ -205,8 +205,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await backend.chat(bot).steer(running.runId!, text);
     patchTurn(bot.id, running.id, (t) => (t.role === "assistant" ? { ...t, steers: [...(t.steers ?? []), text] } : t));
   }, [backend, patchTurn]);
-  const approve = useCallback(async (bot: Bot, turnId: string, choice: string) => {
-    const t = chats()[bot.id]?.turns.find((x): x is AssistantTurn => x.id === turnId && x.role === "assistant");
+  const approve = useCallback(async (bot: Bot, turnId: string, choice: string, requestId?: string) => {
+    // A notification knows the reply's first turn id; the card may sit on a later segment, so fall
+    // back to the turn whose pending prompt matches the notification's request id.
+    const turns = chats()[bot.id]?.turns ?? [];
+    const isA = (x: Turn): x is AssistantTurn => x.role === "assistant";
+    const t = turns.find((x): x is AssistantTurn => isA(x) && x.id === turnId && (!requestId || x.approval?.requestId === requestId))
+      ?? (requestId ? turns.find((x): x is AssistantTurn => isA(x) && x.approval?.requestId === requestId) : undefined);
+    if (t) turnId = t.id;
     if (!backend || !t?.approval?.runId) throw new Error("This approval can't be answered from the phone yet.");
     const submitted = t.approval;
     const client = backend.chat(bot);

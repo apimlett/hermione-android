@@ -174,3 +174,20 @@ test('the approval notification is dismissed when the prompt settles or is answe
   await s.ctx.approve(bot, turnId, 'once');
   assert.deepEqual(dismissed, [['b', 'p0'], ['b', 'p1']]);
 });
+
+test('a notification answer reaches a card on a later segment of the reply', async () => {
+  const calls = [];
+  const s = app({ approve: async (...args) => { calls.push(args); } });
+  const bot = { id: 'b' };
+  await s.ctx.send(bot, 'hi');
+  const firstId = s.chats().b.turns.at(-1).id;
+  s.emit({ type: 'run', runId: 'r1' });
+  s.emit({ type: 'delta', text: 'Working' });
+  s.emit({ type: 'tool', phase: 'started', tool: 'terminal' });   // seals the first segment
+  s.emit({ type: 'approval', approval: { runId: 'r1', requestId: 'p9', generation: 2, title: 'x', choices: ['once', 'deny'] } });
+  const cardTurn = s.chats().b.turns.find(t => t.approval);
+  assert.notEqual(cardTurn.id, firstId, 'card is on a later segment');
+  await s.ctx.approve(bot, firstId, 'once', 'p9');                 // what a notification tap sends
+  assert.deepEqual(calls, [['r1', 'p9', 2, 'once']]);
+  assert.ok(s.chats().b.turns.every(t => !t.approval));
+});

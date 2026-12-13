@@ -90,9 +90,12 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
     // no longer lists it settles it even when its *.settled event was lost with the stream.
     // Each prompt keeps the sequence number of when it was first shown, so a snapshot requested
     // before it appeared can't settle it (see restoreControls).
-    if (a.type === "approval" && !promptsShown.has(a.approval.requestId))
-      promptsShown.set(a.approval.requestId, { generation: a.approval.generation, seq: ++promptSeq });
-    if (a.type === "settled") promptsShown.delete(a.requestId);
+    if (a.type === "approval") {
+      const seen = promptsShown.get(a.approval.requestId);
+      promptsShown.set(a.approval.requestId, { generation: a.approval.generation, seq: seen?.seq ?? ++promptSeq });
+      settledAt.delete(a.approval.requestId);
+    }
+    if (a.type === "settled") { promptsShown.delete(a.requestId); settledAt.set(a.requestId, ++promptSeq); }
     o.onAction(a);
   };
   let currentRun: string | undefined;
@@ -100,6 +103,8 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
   let controlsShown = "";
   let promptsShown = new Map<string, { generation: number; seq: number }>();
   let promptSeq = 0;
+  // When each prompt was settled, so a snapshot requested earlier can't bring the answered card back.
+  const settledAt = new Map<string, number>();
   function unknown(st: any): boolean {
     if (st?.status !== "unknown") return false;
     emit({ type: "done", status: "unknown", code: "unknown_execution", error: "Recovery required: Hermes lost track of this execution. It may have performed work. Resolve the unknown run on Hermes before sending more work; do not retry it blindly." });
@@ -124,8 +129,12 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
       if (!listed.has(id) && p.seq <= since) emit({ type: "settled", requestId: id, generation: p.generation });
     const raw = JSON.stringify(controls);
     if (raw === controlsShown) return;
-    controlsShown = raw;
+    const idOf = (c: any) => c?.request_id ?? c?.prompt_id ?? c?.id;
+    const stale = controls.some((c: any) => (settledAt.get(idOf(c)) ?? -1) > since);
+    // A stale snapshot isn't remembered, so a fresh identical one (prompt really re-asked) still shows.
+    controlsShown = stale ? "" : raw;
     for (const control of controls) {
+      if ((settledAt.get(idOf(control)) ?? -1) > since) continue; // answered after this snapshot was requested
       if (control?.kind === "approval" || control?.kind === "clarify")
         toAction(`${control.kind}.request`, JSON.stringify({ run_id: runId, ...control })).forEach(emit);
     }
