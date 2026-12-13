@@ -14,7 +14,7 @@ import {
 import { BridgeClient, BridgeError } from "./bridge";
 import { bridgeTarget, type HermesConfig } from "./config";
 import { HermesClient, HermesError, type ChatClient } from "./hermes";
-import { deferredChat, GatewayChatClient, type SocketFactory } from "./gateway-chat";
+import { deferredChat, GatewayChatClient, type MirrorEvent, type MirrorHandle, type SocketFactory } from "./gateway-chat";
 import { saveLook, withLook } from "./appearance";
 import * as Store from "./secure";
 
@@ -74,6 +74,10 @@ export class LiveBackend implements Backend {
   private gatewayChat(b: Bot): GatewayChatClient {
     const t = bridgeTarget(this.cfg)!;
     return new GatewayChatClient({ bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory });
+  }
+  async watchBotChat(b: Bot, onEvent: (e: MirrorEvent) => void): Promise<MirrorHandle | null> {
+    const sid = await this.sharedChat(b).catch(() => null);
+    return sid ? this.gatewayChat(b).watch(sid, onEvent) : null;
   }
   supports(f: BridgeFeature) { return this.bridge !== null && BRIDGE_FEATURES.includes(f); }
   notice() { return this.problem; }

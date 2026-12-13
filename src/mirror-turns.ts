@@ -1,0 +1,52 @@
+// Mirrored turns in the chat list (pure; unit-tested). Another surface's turn becomes a user bubble
+// labelled with where it came from plus a streaming reply, both keyed by its Hermes admission id, and
+// merges with reloaded history without duplicates.
+import { applyStream, initialTurn, type AssistantTurn, type Turn } from "./chat-model";
+import type { MirrorEvent } from "./bot-chat-mirror";
+
+// The CLI's surface names (hermes_cli/gateway_tools_notify.py _SURFACE_NAMES): product names, untranslated.
+const SURFACES: Record<string, string> = { desktop: "Desktop", tui: "TUI", webapp: "Webapp", mobile: "Mobile" };
+export function mirrorLabel(client: { name?: string; kind?: string } | null | undefined): string {
+  return (client?.kind && SURFACES[client.kind]) || client?.name || "another device";
+}
+
+const replyId = (adm: string) => `m-${adm}`;
+const promptId = (adm: string) => `mu-${adm}`;
+
+/** The user turns since the last assistant turn: what history already shows as waiting for a reply. */
+function waitingPrompts(turns: Turn[]): string[] {
+  const out: string[] = [];
+  for (let i = turns.length - 1; i >= 0 && turns[i].role === "user"; i--) {
+    const t = turns[i] as { text: string; raw?: string; local?: boolean };
+    if (!t.local) out.push((t.raw ?? t.text).trim());
+  }
+  return out;
+}
+
+export function applyMirror(turns: Turn[], ev: MirrorEvent, freshId: () => string, at = Date.now()): Turn[] {
+  if (ev.type === "resync") return turns;
+  if (ev.type === "actions") return applyStream(turns, replyId(ev.admissionId), ev.actions, freshId, at);
+  // A turn already on screen (a replay or a re-attach shows it again) is the same turn.
+  if (turns.some((t) => (t.role === "assistant" && t.runId === ev.admissionId) || t.id === replyId(ev.admissionId))) return turns;
+  const text = ev.text.trim();
+  const showPrompt = !!text && !waitingPrompts(turns).includes(text);
+  const prompt: Turn[] = showPrompt ? [{ id: promptId(ev.admissionId), role: "user", text: ev.text, at, via: mirrorLabel(ev.client), mirrorOf: ev.admissionId }] : [];
+  const reply: AssistantTurn = { ...initialTurn(replyId(ev.admissionId)), at, startedAt: at, runId: ev.admissionId, mirrored: true, ...(text ? { prompt: ev.text } : {}) };
+  return [...turns, ...prompt, reply];
+}
+
+/** History reloaded while turns were mirrored: history is the record, so finished mirrored turns give way
+ *  to it; a mirrored turn still running is kept after it (its prompt only if history doesn't show it yet). */
+export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
+  const running = new Set(shown.filter((t): t is AssistantTurn => t.role === "assistant" && !!t.runId && t.status === "streaming"
+    && shown.some((x) => x.id === replyId(t.runId!))).map((t) => t.runId!));
+  if (!running.size) return history;
+  const out = [...history];
+  for (const adm of running) {
+    const segments = shown.filter((t) => t.role === "assistant" && t.runId === adm);
+    const prompt = shown.find((t) => t.id === promptId(adm));
+    if (prompt && !waitingPrompts(out).includes(((prompt as { raw?: string }).raw ?? prompt.text).trim())) out.push(prompt);
+    out.push(...segments);
+  }
+  return out;
+}

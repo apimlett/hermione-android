@@ -21,9 +21,14 @@ import { fetch as expoFetch } from "expo/fetch";
 import { approvalChoices, type ApprovalChoice, toAction, type TurnAction } from "./chat-model";
 import type { ChatClient, OnAction, StreamHandle } from "./hermes";
 import type { TurnInput } from "./run-stream";
+import { BotChatMirror, type MirrorEvent, type MirrorHandle } from "./bot-chat-mirror";
+export type { MirrorEvent, MirrorHandle } from "./bot-chat-mirror";
 
 export const GATEWAY_PROTOCOL = "hermes-gateway-v1";
-export const SHARED_CHAT_CLIENT = { name: "hermione-android" };
+/** The phone's label on the gateway (``client.capabilities``; attribution only). ``kind: "mobile"`` is a
+ *  kind Hermes knows (tui_gateway/contracts/common.py CanonicalClientIdentity), so Desktop and the CLI
+ *  show the phone's turns as "continued on Mobile". */
+export const SHARED_CHAT_CLIENT = { name: "hermione-android", kind: "mobile" };
 
 export type SocketLike = {
   readyState: number;
@@ -60,7 +65,7 @@ export class GatewayRpcError extends Error {
 class SocketClosed extends Error {}
 
 /** JSON-RPC over one WebSocket: requests matched by id, events to a listener. */
-class GatewaySocket {
+export class GatewaySocket {
   private next = 0;
   private waiting = new Map<string, { resolve: (v: any) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   closed = false;
@@ -147,13 +152,35 @@ export function gatewayActions(ev: any, admission: string | undefined): TurnActi
 }
 
 const TEXT_ONLY = "Images and files can't be sent to the shared Bot Chat from the phone yet. Send the text on its own, or attach it on Hermes Desktop.";
-const DEFAULT_BACKOFF = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
+export const DEFAULT_BACKOFF = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
 
-type LiveTurn = { sock: GatewaySocket | null; sessionId: string; generation?: number; holdQueue: boolean };
+export type LiveTurn = { sock: GatewaySocket | null; sessionId: string; generation?: number; holdQueue: boolean };
 
 /** ChatClient for the shared Bot Chat. `runId` is the Hermes admission id of the turn. */
 export class GatewayChatClient implements ChatClient {
   private static live = new Map<string, LiveTurn>();
+  /** The phone's own submissions (submission ids, marked before sending) and admissions: a mirror never
+   *  shows these as another surface's turn (the CLI's ``SessionState.mark_own``,
+   *  hermes_cli/gateway_connection.py). Bounded, oldest first. */
+  private static ownInputs = new Set<string>();
+  private static ownAdmissions = new Set<string>();
+  static markOwnInput(id: string) { GatewayChatClient.remember(GatewayChatClient.ownInputs, id); }
+  static markOwnAdmission(id: string) { GatewayChatClient.remember(GatewayChatClient.ownAdmissions, id); }
+  static isOwn(admission: string, inputId?: unknown) {
+    return GatewayChatClient.ownAdmissions.has(admission) || (typeof inputId === "string" && GatewayChatClient.ownInputs.has(inputId));
+  }
+  private static remember(set: Set<string>, id: string) {
+    set.add(id);
+    while (set.size > 512) set.delete(set.values().next().value as string);
+  }
+  /** A turn the mirror shows: answers and Stop reuse the mirror's socket. */
+  static registerLive(admission: string, turn: LiveTurn) { GatewayChatClient.live.set(admission, turn); }
+  static forgetLive(admission: string) { GatewayChatClient.live.delete(admission); }
+
+  /** Live mirror of the Bot Chat (BotChatMirror). */
+  watch(sessionId: string, onEvent: (e: MirrorEvent) => void): MirrorHandle {
+    return new BotChatMirror(this.o, sessionId, onEvent).start();
+  }
   constructor(private o: SharedChatOptions) {}
 
   private async bridge<T>(path: string): Promise<T> {
@@ -275,8 +302,11 @@ export class GatewayChatClient implements ChatClient {
       sock.onEvent = handle;
       if (first) {
         epoch = snap.replay_epoch; lastSeq = Number(snap.last_sequence ?? 0);
-        const r = await sock.request<any>("prompt.submit", { session_id: turn.sessionId, text: input as string, submission_id: opts.key ?? `hm-${Date.now().toString(36)}` });
+        const submissionId = opts.key ?? `hm-${Date.now().toString(36)}`;
+        GatewayChatClient.markOwnInput(submissionId); // before sending: its pending row may arrive first
+        const r = await sock.request<any>("prompt.submit", { session_id: turn.sessionId, text: input as string, submission_id: submissionId });
         admission = r.admission_id;
+        GatewayChatClient.markOwnAdmission(admission!);
         if (typeof r.execution_generation === "number") turn.generation = r.execution_generation;
         emit({ type: "run", runId: admission! });
         GatewayChatClient.live.set(admission!, turn);

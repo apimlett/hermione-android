@@ -13,12 +13,13 @@ execSync("./node_modules/.bin/esbuild src/live-backend.ts --bundle --platform=no
 const mem = new Map();
 globalThis.localStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
 const { LiveBackend } = await import("../node_modules/.cache/poc-shared-chat/live-bridge.mjs");
-let stack, bridgeUrl, bridgeKey;
+let stack, bridgeUrl, bridgeKey, lines;
 
 before(async () => {
   if (skip) return;
   stack = spawn("python3", ["test/bridge_stack.py"], { env: { ...process.env, HERMES_BRIDGE_SRC: SRC, HM_SHARED_CHAT: "1" }, stdio: ["pipe", "pipe", "ignore"] });
-  const line = await new Promise((res) => createInterface({ input: stack.stdout }).once("line", res));
+  lines = createInterface({ input: stack.stdout });
+  const line = await new Promise((res) => lines.once("line", res));
   ({ bridge: bridgeUrl, key: bridgeKey } = JSON.parse(line));
 });
 after(() => { stack?.stdin.end(); stack?.kill(); });
@@ -44,4 +45,27 @@ test("a phone turn runs in the shared Bot Chat through the bridge relay", { skip
   assert.deepEqual(actions.filter((a) => a.type === "delta").map((a) => a.text).join(""), "Hello");
   assert.ok(actions.some((a) => a.type === "settled" && a.requestId === "p-1"));
   assert.deepEqual(actions.filter((a) => a.type === "final" || a.type === "done").map((a) => a.text ?? a.status), ["Hello, done", "completed"]);
+});
+
+test("a turn sent from Desktop appears live on the phone through the relay, and its approval is answered from the phone", { skip }, async () => {
+  const be = new LiveBackend({ baseUrl: "https://host.example.ts.net", apiKey: "main-key-" + "m".repeat(20), cfClientId: "", cfClientSecret: "", bridgeUrl, bridgeKey },
+    { socketFactory: (url, protocols, headers) => new WebSocket(url, { protocols, headers }) });
+  const bot = (await be.listBots()).find((b) => b.profile === "default");
+  await be.botChatSession(bot);
+  const events = [];
+  const handle = await be.watchBotChat(bot, (e) => events.push(e));
+  assert.ok(handle, "shared mode offers a live mirror");
+  await new Promise((r) => setTimeout(r, 300)); // attached
+  stack.stdin.write("foreign\n");
+  await until(() => events.some((e) => e.type === "actions" && e.actions.some((a) => a.type === "approval")));
+  assert.deepEqual(events[0], { type: "turn", admissionId: "adm-desktop-1", text: "hello from the desktop", client: { name: "hermes-desktop", kind: "desktop" }, inFlight: false });
+  const actions = events.filter((e) => e.type === "actions").flatMap((e) => e.actions);
+  assert.equal(actions.filter((a) => a.type === "delta").map((a) => a.text).join(""), "Desktop");
+  const { approval } = actions.find((a) => a.type === "approval");
+  await be.chat(bot).approve(approval.runId, approval.requestId, approval.generation, "once");
+  await until(() => events.some((e) => e.type === "actions" && e.actions.some((a) => a.type === "done")));
+  const tail = events.filter((e) => e.type === "actions").flatMap((e) => e.actions).map((a) => a.type);
+  assert.ok(tail.includes("settled"));
+  assert.equal(events.filter((e) => e.type === "turn").length, 1);
+  handle.close();
 });

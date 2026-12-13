@@ -52,6 +52,8 @@ export type AssistantTurn = {
   pendingSteer?: string;
   /** Mid-turn commentary sealed into its own bubble (Telegram sends these immediately). */
   note?: boolean;
+  /** A reply to a turn another surface (Desktop, the Webapp, the CLI) sent, mirrored live (mirror-turns.ts). */
+  mirrored?: boolean;
 };
 export type UserTurn = { id: string; role: "user"; text: string; at?: number;
   /** Local image URIs shown in the bubble (this phone only). */
@@ -65,7 +67,9 @@ export type UserTurn = { id: string; role: "user"; text: string; at?: number;
   /** The message exactly as Hermes stores it (when the shown text differs). */
   raw?: string;
   /** A command you ran (its answer is a local assistant turn); not part of Hermes's transcript. */
-  local?: boolean };
+  local?: boolean;
+  /** Sent from another surface and mirrored live: where from ("Desktop") and its Hermes admission id. */
+  via?: string; mirrorOf?: string };
 export type Turn = UserTurn | AssistantTurn;
 
 export type TurnAction =
@@ -224,7 +228,9 @@ export function toAction(event: string, raw: string): TurnAction[] {
 }
 
 /** Hermes /messages rows -> plain user/assistant text with optional ms timestamps. */
-export type HistoryMessage = { role: "user" | "assistant"; text: string; at?: number; images?: number };
+export type HistoryMessage = { role: "user" | "assistant"; text: string; at?: number; images?: number;
+  /** The row's transcript id when the server sends one (the shared Bot Chat's session.transcript row_id). */
+  id?: string };
 export function parseMessages(r: any): HistoryMessage[] {
   const list: any[] = Array.isArray(r) ? r : r?.messages ?? r?.data ?? [];
   return list
@@ -233,7 +239,8 @@ export function parseMessages(r: any): HistoryMessage[] {
       const parts: any[] = typeof m.content === "string" ? [] : Array.isArray(m.content) ? m.content : [];
       const images = parts.filter((p) => p && (p.type === "image_url" || p.type === "input_image" || p.type === "image")).length;
       const text = typeof m.content === "string" ? m.content : parts.map((p) => p?.text ?? "").join("");
-      return { role: m.role, text, at: toMs(m.timestamp ?? m.created_at), ...(images ? { images } : {}) };
+      const id = typeof m.id === "number" || (typeof m.id === "string" && m.id) ? String(m.id) : undefined;
+      return { role: m.role, text, at: toMs(m.timestamp ?? m.created_at), ...(images ? { images } : {}), ...(id ? { id } : {}) };
     })
     .filter((m) => m.text.trim() || m.images); // whitespace-only rows would render as empty bubbles
 }

@@ -8,18 +8,20 @@ import { stepsFromHistory, withKeptSteps } from "./steps-from-history";
 
 let seq = 0;
 const nextId = (p: string) => `${p}${Date.now().toString(36)}${(seq++).toString(36)}`;
+/** A stored row's turn id: stable across reloads when the server names the row (dedupe by message id). */
+const rowTurnId = (m: HistoryMessage, p: string) => (m.id ? `h${m.id}` : nextId(p));
 
 export const toTurns = (history: HistoryMessage[], steps: Step[][] = []): Turn[] => {
   let prompt: string | undefined;
   return history.map((m, i) => {
     if (m.role === "user") {
-      if (isGatewayNotice(m.text)) { prompt = undefined; const n = parseNotice(m.text); return { id: nextId("u"), role: "user", text: n.title, raw: m.text, notice: n, at: m.at }; }
+      if (isGatewayNotice(m.text)) { prompt = undefined; const n = parseNotice(m.text); return { id: rowTurnId(m, "u"), role: "user", text: n.title, raw: m.text, notice: n, at: m.at }; }
       prompt = m.text;
       const { text, files } = splitFiles(m.text);
-      return { id: nextId("u"), role: "user", text: tidyEscapes(text), at: m.at, ...(text !== m.text ? { raw: m.text } : {}), ...(files.length ? { files } : {}), ...(m.images ? { imageCount: m.images } : {}) };
+      return { id: rowTurnId(m, "u"), role: "user", text: tidyEscapes(text), at: m.at, ...(text !== m.text ? { raw: m.text } : {}), ...(files.length ? { files } : {}), ...(m.images ? { imageCount: m.images } : {}) };
     }
     const text = tidyEscapes(m.text);
-    return { ...initialTurn(nextId("a")), text, steps: steps[i] ?? [], status: "completed", at: m.at, prompt, ...(text !== m.text ? { raw: m.text } : {}) };
+    return { ...initialTurn(rowTurnId(m, "a")), text, steps: steps[i] ?? [], status: "completed", at: m.at, prompt, ...(text !== m.text ? { raw: m.text } : {}) };
   });
 };
 

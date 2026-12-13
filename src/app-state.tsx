@@ -14,6 +14,8 @@ import { LiveBackend } from "./live-backend";
 import * as Store from "./secure";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { loadTurns, toTurns } from "./history-turns";
+import { applyMirror, mergeHistory } from "./mirror-turns";
+import type { MirrorEvent, MirrorHandle } from "./bot-chat-mirror";
 import { splitFiles, withFiles } from "./files";
 import { skillDisplay } from "./slash";
 import { AppCtx, EMPTY, flushDrafts, live, nextId, plain, raf, setChats, setDraft, setHappy, setLastAt, setPreview, setReactions, setUnread, slice, syncChatState, touch, waitForQueuedReply, retryReason, type BotChat, type Ctx } from "./app-state-hooks";
@@ -97,7 +99,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         if (loadGeneration.current[bot.id] !== generation) return;
         const { history, turns } = loadTurns(raw);
-        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: c.turns.length ? c.turns : turns, loaded: true, error: undefined }));
+        // Turns the phone added before history arrived win; mirrored ones merge with it.
+        const ownTurns = (c: BotChat) => c.turns.some((t) => !(t.role === "assistant" && t.mirrored) && !(t.role === "user" && t.mirrorOf));
+        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: ownTurns(c) ? c.turns : mergeHistory(turns, c.turns), loaded: true, error: undefined }));
         const last = history[history.length - 1];
         if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
       } catch (e: any) { if (loadGeneration.current[bot.id] === generation) patchChat(bot.id, (c) => ({ ...c, loaded: true, error: String(e?.message ?? e) })); }
@@ -123,6 +127,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       touch(bot.id);
       if (active.current !== bot.id) setUnread((u) => ({ ...u, [bot.id]: (u[bot.id] ?? 0) + 1 }));
       if (a.status === "queued") void awaitQueuedReply(bot, aid);
+      // The mirror asked for a history reload while this turn ran: do it now.
+      if (resyncAfterTurn.current[bot.id]) { delete resyncAfterTurn.current[bot.id]; setTimeout(() => void resyncChat(bot), 0); }
     };
     const fail = (e: any) => { patchTurn(bot.id, aid, (t) => reduce(t, { type: "done", status: "failed", error: String(e?.message ?? e) })); patchChat(bot.id, (c) => ({ ...c, busy: false })); };
     const attempt = async (retried: boolean) => {
@@ -172,14 +178,66 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [patchTurn, runTurn]);
   const syncChat = useCallback((bot: Bot) => syncChatState({ backend, bot, chats, patchChat, setPreview, touch }), [backend, patchChat]);
   const appActive = useRef(true);
+  // Live mirror of the open chat (shared Bot Chat only): turns other surfaces send show here as they run.
+  const mirrors = useRef<Record<string, MirrorHandle>>({});
+  const mirrorWanted = useRef<string | null>(null);
+  const resyncAfterTurn = useRef<Record<string, boolean>>({});
+  const resyncChat = useCallback(async (bot: Bot) => {
+    if (!backend) return;
+    if (chats()[bot.id]?.busy) { resyncAfterTurn.current[bot.id] = true; return; } // after the phone's own turn
+    try {
+      const c = chats()[bot.id];
+      const sid = c?.sessionId ?? (await backend.botChatSession(bot));
+      const { history, turns } = loadTurns(await backend.chat(bot).messages(sid), c?.turns ?? []);
+      patchChat(bot.id, (x) => (x.busy ? x : { ...x, turns: mergeHistory(turns, x.turns) }));
+      const last = history[history.length - 1];
+      if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
+    } catch {}
+  }, [backend, patchChat]);
+  const stopMirrors = useCallback((keep?: string) => {
+    for (const [id, h] of Object.entries(mirrors.current)) if (id !== keep) { h.close(); delete mirrors.current[id]; }
+  }, []);
+  const startMirror = useCallback(async (bot: Bot) => {
+    if (!backend?.watchBotChat || bot.needsKey || mirrors.current[bot.id]) return;
+    let queue: MirrorEvent[] = []; let scheduled = false;
+    const flush = () => {
+      scheduled = false; if (!queue.length) return;
+      const q = queue; queue = [];
+      patchChat(bot.id, (c) => ({ ...c, turns: q.reduce((turns, e) => applyMirror(turns, e, () => nextId("a")), c.turns) }));
+    };
+    const handle = await backend.watchBotChat(bot, (e) => {
+      if (e.type === "resync") { flush(); void resyncChat(bot); return; }
+      if (e.type === "turn") { flush(); queue.push(e); flush(); if (e.text) setPreview((p) => ({ ...p, [bot.id]: plain(e.text) })); touch(bot.id); return; }
+      for (const a of e.actions) {
+        if (a.type === "approval" && a.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, `m-${e.admissionId}`, a.approval);
+        if (a.type === "settled") dismissApproval?.(bot, a.requestId);
+        if (a.type === "final" && a.text) setPreview((p) => ({ ...p, [bot.id]: plain(a.text) }));
+      }
+      queue.push(e);
+      if (e.actions.some((a) => a.type === "done")) {
+        flush(); touch(bot.id);
+        // History is the record: re-read it quietly so the mirrored turn takes its stored form.
+        setTimeout(() => { const b = bots.find((x) => x.id === bot.id); if (b) void syncChat(b); }, 800);
+        return;
+      }
+      if (!scheduled) { scheduled = true; raf(flush); }
+    }).catch(() => null);
+    if (!handle) return;
+    if (mirrorWanted.current !== bot.id || mirrors.current[bot.id]) { handle.close(); return; } // left meanwhile
+    mirrors.current[bot.id] = handle;
+    if (!appActive.current) handle.pause();
+  }, [backend, patchChat, resyncChat, syncChat, bots]);
+  useEffect(() => () => stopMirrors(), [backend, stopMirrors]);
   useEffect(() => {
     const sub = AppState.addEventListener?.("change", (st) => {
       const was = appActive.current; appActive.current = st === "active";
-      if (st !== "active") { flushDrafts(); Object.values(aborts.current).forEach((h) => h?.quiet?.(true)); return; }
+      if (st !== "active") { flushDrafts(); Object.values(aborts.current).forEach((h) => h?.quiet?.(true)); Object.values(mirrors.current).forEach((h) => h.pause()); return; }
       if (was) return;
       Object.values(aborts.current).forEach((h) => { h?.quiet?.(false); h?.nudge?.(); });
+      // Foreground: the mirror re-attaches and replays what it missed (or asks for a history reload).
+      Object.values(mirrors.current).forEach((h) => h.resume());
       const id = active.current; const bot = id ? bots.find((b) => b.id === id) : undefined;
-      if (bot) void syncChat(bot);
+      if (bot && !mirrors.current[bot.id]) void syncChat(bot); // a mirror catches up itself
     });
     return () => sub?.remove();
   }, [bots, syncChat]);
@@ -237,7 +295,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await loadChat(bot, true); }, [backend, loadChat]);
   const runCommand = useCallback(async (bot: Bot, command: string, profileWide: boolean) => { if (!backend?.runCommand) throw new CommandError({ kind: "no_bridge" }); const sid = chats()[bot.id]?.sessionId ?? (await backend.botChatSession(bot)); return backend.runCommand(bot, sid, command, profileWide); }, [backend]);
   const commandReply = useCallback((bot: Bot, typed: string, answer: string) => { const at = Date.now(); patchChat(bot.id, (c) => ({ ...c, turns: [...c.turns, { id: nextId("u"), role: "user", text: typed, at, local: true }, { ...initialTurn(nextId("a")), text: answer, status: "completed", at, local: true }] })); touch(bot.id, at); }, [patchChat]);
-  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary]);
+  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); mirrorWanted.current = id; stopMirrors(id ?? undefined); const b = id ? bots.find((x) => x.id === id) : undefined; if (b) void startMirror(b); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary, startMirror, stopMirrors]);
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }
 export { parseMessages } from "./chat-model";

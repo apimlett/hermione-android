@@ -49,7 +49,7 @@ export const TurnRow = memo(function TurnRow({ turn, bot, time, fresh, highlight
   const reaction = useReaction(turn.id);
   const longPress = () => onLong(turn);
   if (turn.role === "user" && turn.notice) return <NoticeChip title={turn.notice.title} body={turn.notice.body} time={time} />;
-  if (turn.role === "user") return <Rise play={fresh}><UserRow t={turn} time={time} reaction={reaction} longPress={longPress} unreact={() => react(turn.id, null)} quote={() => onQuote(turn)} highlight={highlight} /></Rise>;
+  if (turn.role === "user") return <Rise play={fresh}>{turn.via ? <Text style={[type.label, { color: colors.muted, textAlign: "right", paddingRight: 6, marginBottom: 2 }]}>{`Continued on ${turn.via}`}</Text> : null}<UserRow t={turn} time={time} reaction={reaction} longPress={longPress} unreact={() => react(turn.id, null)} quote={() => onQuote(turn)} highlight={highlight} /></Rise>;
   const t = turn as AssistantTurn;
   const activity = activityLine(t);
   const wide = !!t.text && scrollsSideways(t.text);

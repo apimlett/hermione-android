@@ -89,3 +89,16 @@ test('the shared chat is never forked or renamed from the phone', async () => {
   assert.equal(await be.botChatSession(bot), BOT_ID);
   await assert.rejects(be.updateSession(bot, BOT_ID, { title: 'Renamed' }), /canonical Bot Chat/);
 });
+
+test('the live mirror is offered only for the shared chat', async () => {
+  const opened = [];
+  const factory = (url) => { opened.push(url); const s = { readyState: 0, send() {}, close() {} }; return s; };
+  const be = backend({ socketFactory: factory });
+  const h = await be.watchBotChat(bot, () => {});
+  assert.ok(h);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(opened[0], 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
+  h.close();
+  mode = 'off';
+  assert.equal(await backend().watchBotChat(bot, () => {}), null);
+});

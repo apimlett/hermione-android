@@ -3,6 +3,7 @@ import type { Backend, Bot, CommandResult } from "./backend";
 import type { HermesConfig } from "./config";
 import { type AssistantTurn, type Turn, parseMessages } from "./chat-model";
 import { historyRefreshCanApply, loadTurns } from "./history-turns";
+import { mergeHistory } from "./mirror-turns";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { splitFiles } from "./files";
 import { skillDisplay } from "./slash";
@@ -91,7 +92,7 @@ export async function syncChatState({ backend, bot, chats, patchChat, setPreview
     const same = shown.length === history.length && history.every((m, i) => m.text === ((shown[i] as { raw?: string }).raw ?? shown[i].text));
     const missing = history.some((m, i) => m.role === "assistant" && turns[i]?.role === "assistant" && turns[i].steps.length && !(shown[i] as AssistantTurn | undefined)?.steps?.length);
     if (same && !missing) return;
-    patchChat(bot.id, (x) => ({ ...x, sessionId: sid, turns, error: undefined }));
+    patchChat(bot.id, (x) => ({ ...x, sessionId: sid, turns: mergeHistory(turns, x.turns), error: undefined }));
     const last = history[history.length - 1];
     if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
   } catch {}

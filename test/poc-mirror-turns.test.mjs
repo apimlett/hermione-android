@@ -1,0 +1,83 @@
+// Mirrored turns in the chat list: another surface's turn becomes a user bubble labelled with where it
+// came from plus a streaming reply, keyed by its Hermes admission id, and merges with reloaded history
+// without duplicates. Pure functions (src/mirror-turns.ts).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+execSync('./node_modules/.bin/esbuild src/mirror-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/mirror-turns.mjs --log-level=error');
+const { applyMirror, mergeHistory, mirrorLabel } = await import('../node_modules/.cache/poc-shared-chat/mirror-turns.mjs');
+let n = 0; const fresh = () => `x${n++}`;
+const DESKTOP = { name: 'hermes-desktop', kind: 'desktop' };
+const turn = (adm, text, extra = {}) => ({ type: 'turn', admissionId: adm, text, client: DESKTOP, inFlight: false, ...extra });
+const acts = (adm, ...actions) => ({ type: 'actions', admissionId: adm, actions });
+const history = [{ id: 'h1', role: 'user', text: 'earlier' }, { id: 'h2', role: 'assistant', text: 'reply', steps: [], status: 'completed' }];
+
+test('a mirrored turn adds the labelled prompt and a streaming reply keyed by the admission', () => {
+  const t = applyMirror(history, turn('adm-1', 'deploy it'), fresh, 1000);
+  assert.equal(t.length, 4);
+  assert.deepEqual(t[2], { id: 'mu-adm-1', role: 'user', text: 'deploy it', at: 1000, via: 'Desktop', mirrorOf: 'adm-1' });
+  assert.equal(t[3].id, 'm-adm-1');
+  assert.equal(t[3].runId, 'adm-1');
+  assert.equal(t[3].status, 'streaming');
+  assert.equal(t[3].mirrored, true);
+  assert.equal(t[3].prompt, 'deploy it');
+});
+
+test('the same turn twice (a replay, a re-attach) is shown once', () => {
+  const once = applyMirror(history, turn('adm-1', 'deploy it'), fresh);
+  assert.equal(applyMirror(once, turn('adm-1', 'deploy it', { inFlight: true }), fresh), once);
+});
+
+test("the prompt isn't repeated when history already shows it (the turn was in flight at reload)", () => {
+  const withPrompt = [...history, { id: 'h3', role: 'user', text: 'deploy it' }];
+  const t = applyMirror(withPrompt, turn('adm-1', 'deploy it'), fresh);
+  assert.deepEqual(t.map(x => x.id), ['h1', 'h2', 'h3', 'm-adm-1']);
+});
+
+test('no prompt bubble for automation or hidden turns', () => {
+  const t = applyMirror(history, turn('adm-a', ''), fresh);
+  assert.deepEqual(t.map(x => x.id), ['h1', 'h2', 'm-adm-a']);
+});
+
+test('stream actions land on the mirrored reply; unknown admissions change nothing', () => {
+  let t = applyMirror(history, turn('adm-1', 'go'), fresh);
+  t = applyMirror(t, acts('adm-1', { type: 'delta', text: 'Do' }, { type: 'delta', text: 'ne' }), fresh);
+  t = applyMirror(t, acts('adm-1', { type: 'approval', approval: { requestId: 'p', generation: 6, title: 'Approval needed', runId: 'adm-1' } }), fresh);
+  assert.equal(t.at(-1).text, 'Done');
+  assert.equal(t.at(-1).approval.requestId, 'p');
+  t = applyMirror(t, acts('adm-1', { type: 'settled', requestId: 'p', generation: 6 }, { type: 'done', status: 'completed' }), fresh);
+  assert.equal(t.at(-1).status, 'completed');
+  assert.equal(t.at(-1).approval, undefined);
+  assert.equal(applyMirror(t, acts('adm-zzz', { type: 'delta', text: 'x' }), fresh), t);
+});
+
+test('reloaded history replaces finished mirrored turns and keeps the one still running, without duplicates', () => {
+  let shown = applyMirror(history, turn('adm-1', 'first'), fresh);
+  shown = applyMirror(shown, acts('adm-1', { type: 'final', text: 'one' }, { type: 'done', status: 'completed' }), fresh);
+  shown = applyMirror(shown, turn('adm-2', 'second'), fresh);
+  shown = applyMirror(shown, acts('adm-2', { type: 'delta', text: 'tw' }), fresh);
+  const reloaded = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'one', steps: [], status: 'completed' },
+    { id: 'h5', role: 'user', text: 'second' }];
+  const merged = mergeHistory(reloaded, shown);
+  assert.deepEqual(merged.map(x => x.id), ['h1', 'h2', 'h3', 'h4', 'h5', 'm-adm-2']);
+  assert.equal(merged.at(-1).text, 'tw');
+  // History without the running turn's prompt yet keeps the mirrored prompt bubble.
+  assert.deepEqual(mergeHistory([...history], shown).map(x => x.id).slice(-2), ['mu-adm-2', 'm-adm-2']);
+});
+
+test('the label names the surface the way the CLI does', () => {
+  assert.equal(mirrorLabel({ kind: 'desktop' }), 'Desktop');
+  assert.equal(mirrorLabel({ kind: 'webapp' }), 'Webapp');
+  assert.equal(mirrorLabel({ kind: 'tui', name: 'hermes' }), 'TUI');
+  assert.equal(mirrorLabel({ name: 'hermes-cli' }), 'hermes-cli');
+  assert.equal(mirrorLabel(null), 'another device');
+});
+
+test('history rows keep their transcript id, so a reload maps each message to the same turn', async () => {
+  execSync('./node_modules/.bin/esbuild src/history-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/history-turns.mjs --log-level=error');
+  const { loadTurns } = await import('../node_modules/.cache/poc-shared-chat/history-turns.mjs');
+  const raw = { messages: [{ id: 41, role: 'user', content: 'same', timestamp: 1 }, { id: 42, role: 'assistant', content: 'same', timestamp: 2 }] };
+  const a = loadTurns(raw).turns, b = loadTurns(raw).turns;
+  assert.deepEqual(a.map(t => t.id), ['h41', 'h42']);
+  assert.deepEqual(a.map(t => t.id), b.map(t => t.id));
+});
