@@ -22,6 +22,7 @@ import { SetupChat } from "../../src/ui/setup-chat";
 import { colors, radii, type } from "../../src/ui/theme";
 import { useLoad } from "../../src/use-load";
 import { ChatSkeleton, DayDivider, EmptyChat, Header, JumpButton, RowBoundary, TurnRow } from "./bits";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const AWAY = 320;
 function SearchBar({ query, setQuery, position, onNext, onPrev, onClose }: { query: string; setQuery: (q: string) => void; position: [number, number]; onNext: () => void; onPrev: () => void; onClose: () => void }) {
@@ -39,6 +40,7 @@ function SearchBar({ query, setQuery, position, onNext, onPrev, onClose }: { que
   );
 }
 export default function BotChatScreen() {
+  const themeMode = useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const app = useApp();
@@ -192,7 +194,7 @@ export default function BotChatScreen() {
           </View>
         ) : (
           <View style={{ flex: 1 }}>
-            <FlatList ref={list} data={rows} keyExtractor={(r) => r.key} renderItem={render} inverted maintainVisibleContentPosition={follow.current!.anchor()} onScroll={onScroll} scrollEventThrottle={64} keyboardShouldPersistTaps="handled" removeClippedSubviews={false} contentContainerStyle={{ paddingHorizontal: 14, paddingTop: bottomInset + 12, paddingBottom: topInset + 12, gap: 18 }} />
+            <FlatList ref={list} data={rows} keyExtractor={(r) => r.key} renderItem={render} extraData={themeMode} inverted maintainVisibleContentPosition={follow.current!.anchor()} onScroll={onScroll} scrollEventThrottle={64} keyboardShouldPersistTaps="handled" removeClippedSubviews={false} contentContainerStyle={{ paddingHorizontal: 14, paddingTop: bottomInset + 12, paddingBottom: topInset + 12, gap: 18 }} />
             {away ? <JumpButton unseen={unseen} onPress={jump} bottom={bottomInset + 12} /> : null}
           </View>
         )}

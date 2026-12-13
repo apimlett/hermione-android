@@ -4,8 +4,10 @@ import { memo } from "react";
 import { View, type ViewStyle } from "react-native";
 import Svg, { Defs, LinearGradient, Rect, Stop } from "react-native-svg";
 import { colors } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 export const Scrim = memo(function Scrim({ side, style, strength = 0.94 }: { side: "top" | "bottom"; style?: ViewStyle; strength?: number }) {
+  useThemeMode();
   const id = `scrim-${side}`;
   const [from, to] = side === "top" ? ["0", "1"] : ["1", "0"];
   return (

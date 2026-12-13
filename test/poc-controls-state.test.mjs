@@ -158,7 +158,7 @@ test('unknown execution renders recovery required, not working or Retry', () => 
     react: { Component: class {}, memo: f => f }, 'react/jsx-runtime': { jsx, jsxs: jsx },
     'react-native': { Text: 'Text', View: 'View' },
     '../../src/app-state': { useApp: () => ({}), useReaction() {} }, '../../src/ui/activity': { activityLine: () => undefined },
-    '../../src/prefs': { usePrefs: () => true }, '../../src/ui/theme': { colors: {}, type: {} },
+    '../../src/prefs': { usePrefs: () => true }, '../../src/ui/theme': { colors: {}, type: {} }, '../../src/ui/theme-mode': { useThemeMode: () => 'light' },
   });
   const tree = TurnRow({ turn: { ...model.initialTurn('t1'), status: 'unknown', prompt: 'hi', error: 'Recovery required: resolve on Hermes', runId: 'r1' }, bot });
   const strings = [];

@@ -8,6 +8,7 @@ import { FACE_MOODS, type FaceMood } from "../src/ui/face-state";
 import { tapHaptic } from "../src/ui/haptics";
 import { Screen, Section } from "../src/ui/kit";
 import { colors, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const COLS: { c: string; c2?: string; mood: FaceMood; label: string }[] = [
   { c: PALETTE[0].a, mood: "idle", label: "Midnight" },
@@ -29,6 +30,7 @@ function Expression({ mood, i }: { mood: FaceMood; i: number }) {
 }
 
 export default function Faces() {
+  useThemeMode();
   return (
     <Screen title="Faces & colours" subtitle="Tap a face to say hi">
       <Section title="Expressions" footer="Faces only change with what a bot is really doing: listening while you type, thinking and working during a run, waiting for your OK, a short hop when a reply lands, and a concerned look when something failed.">

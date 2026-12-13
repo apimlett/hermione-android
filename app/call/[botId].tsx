@@ -2,8 +2,10 @@
 import { router } from "expo-router";
 import { Pressable, Text, View } from "react-native";
 import { colors, type } from "../../src/ui/theme";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 export default function CallScreen() {
+  useThemeMode();
   return <View style={{flex:1,backgroundColor:colors.canvas,padding:28,justifyContent:"center",gap:20}}>
     <Text style={type.title}>Voice is not included yet</Text>
     <Text style={type.body}>Voice calls are disabled in this POC until on-device speech processing has been verified. Your microphone is not accessed.</Text>

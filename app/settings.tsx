@@ -11,8 +11,10 @@ import { liveConnectionError } from "../src/secure";
 import { useApp } from "../src/app-state";
 import { Logo } from "../src/ui/logo";
 import { colors, font, radii, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 export default function Settings() {
+  useThemeMode();
   const { config, save, demo, setDemo } = useApp();
   const insets = useSafeAreaInsets();
   const [f, setF] = useState<HermesConfig>({ bridgeUrl: "", bridgeKey: "", ...(config ?? { baseUrl: "", apiKey: "", cfClientId: "", cfClientSecret: "" }) });

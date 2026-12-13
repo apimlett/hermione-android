@@ -68,3 +68,11 @@ export function cardCenterX(index: number, selectedIndex: number, viewportWidth:
   "worklet";
   return viewportWidth / 2 + (index - selectedIndex) * spacingFor(cardWidth);
 }
+
+/** Scroll offset the attention carousel's morph uses: how far Home has scrolled past the carousel's
+ *  own top (`top`, its y in the list content), never negative. The cards stay full size and
+ *  touchable until the carousel itself reaches the top of the list. */
+export function carouselScrollOffset(listOffset: number, top: number): number {
+  "worklet";
+  return Math.max(0, listOffset - top);
+}

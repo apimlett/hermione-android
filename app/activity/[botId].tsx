@@ -12,8 +12,10 @@ import { colors } from "../../src/ui/theme";
 import { useLoad } from "../../src/use-load";
 import { useWorkers } from "../../src/worker-monitor";
 import { WorkerPanel } from "../../src/ui/worker-panel";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 export default function ActivityScreen() {
+  useThemeMode();
   const { botId, worker } = useLocalSearchParams<{ botId: string; worker?: string }>();
   const bot = useBot(botId);
   const { backend } = useApp();

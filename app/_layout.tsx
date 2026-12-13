@@ -8,6 +8,7 @@ import { AppProvider, useApp } from "../src/app-state";
 import { WorkerProvider } from "../src/worker-monitor";
 import { clearBotNotifications, ensureNotifications, onNotificationTap } from "../src/notify";
 import { colors, font, setTheme } from "../src/ui/theme";
+import { ThemeModeContext } from "../src/ui/theme-mode";
 import { loadPrefs, usePrefs } from "../src/prefs";
 import { AppLock } from "../src/ui/app-lock";
 import { ToastHost } from "../src/ui/toast";
@@ -98,14 +99,16 @@ export default function RootLayout() {
   const lastCrash = useLastCrash();
   const appearance = usePrefs((p) => p.appearance);
   // Resolve the theme during render, before any screen draws. setTheme mutates the shared tokens and
-  // is idempotent; useColorScheme re-renders on a system change, and the Stack key remounts screens so
-  // nothing keeps the previous palette. (Applying it in an effect left screens half-themed.)
+  // is idempotent; useColorScheme re-renders on a system change. ThemeModeContext then re-renders every
+  // screen and memoized component (they call useThemeMode) without remounting the stack, so unsaved
+  // form fields survive a theme change. (Applying it in an effect left screens half-themed.)
   const system = useColorScheme();
   const mode = appearance === "system" ? (system === "dark" ? "dark" : "light") : appearance;
   setTheme(mode);
   // Fonts are the platform's Roboto family (DS v0.2), so there is nothing to load first.
   if (lastCrash) return <CrashReport crash={lastCrash} />;
   return (
+    <ThemeModeContext.Provider value={mode}>
     <GestureHandlerRootView style={{ flex: 1 }}>
     <SafeAreaProvider>
       <AppProvider>
@@ -113,7 +116,7 @@ export default function RootLayout() {
         <NotificationTaps />
         <StatusBar style={mode === "light" ? "dark" : "light"} />
         {/* Screens slide in from the right (native stack, UI thread); Home and modals keep their own. */}
-        <Stack key={mode} screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.canvas }, animation: "slide_from_right", animationDuration: 260 }}>
+        <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.canvas }, animation: "slide_from_right", animationDuration: 260 }}>
           <Stack.Screen name="index" options={{ animation: "fade" }} />
           <Stack.Screen name="settings" options={{ presentation: "modal", animation: "slide_from_bottom" }} />
         </Stack>
@@ -123,5 +126,6 @@ export default function RootLayout() {
       </AppProvider>
     </SafeAreaProvider>
     </GestureHandlerRootView>
+    </ThemeModeContext.Provider>
   );
 }

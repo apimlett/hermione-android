@@ -13,10 +13,12 @@ import { AppearancePicker, useCheer } from "../src/ui/appearance-picker";
 import { useLoad } from "../src/use-load";
 import { Button, Chip, TapFace, ComingSoon, ErrorText, Field, Heading, Screen, Section } from "../src/ui/kit";
 import { colors, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const pick = <T,>(xs: T[]) => xs[Math.floor(Math.random() * xs.length)];
 
 export default function NewBotScreen() {
+  useThemeMode();
   const { backend, reloadBots } = useApp();
   const [b, setB] = useState<NewBot>({ name: "", emoji: "🦊", color: PALETTE[1].a, shape: "blob", description: "", persona: "", toolsets: ["web", "memory"] });
   const [profile, setProfile] = useState(""); const [key, setKey] = useState("");

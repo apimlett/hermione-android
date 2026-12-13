@@ -2,7 +2,8 @@
 // attention, the team roster and the bottom navigation.
 import { router, useFocusEffect } from "expo-router";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
-import Animated, { useAnimatedScrollHandler, useReducedMotion, useSharedValue } from "react-native-reanimated";
+import { carouselScrollOffset } from "../src/ui/attention-geometry";
+import Animated, { useAnimatedScrollHandler, useDerivedValue, useReducedMotion, useSharedValue } from "react-native-reanimated";
 import { Activity as ActivityIcon, ArrowRight, CalendarClock, CircleAlert, ChevronRight, Ellipsis, Home as HomeIcon, LayoutGrid, Palette, Plus, Search, Settings, ShieldCheck, Star, UserRound, X } from "lucide-react-native";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -19,10 +20,12 @@ import { useLoad } from "../src/use-load";
 import { Sheet, SheetRow } from "../src/ui/sheet";
 import { relTime } from "../src/ui/time";
 import { colors, font, layout, radii, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const open = (b: Bot) => router.push(`/bot/${encodeURIComponent(b.id)}`);
 
 export default function Home() {
+  const themeMode = useThemeMode();
   const { ready, backend, bots, botsLoaded, botsError, demo, setDemo, primaryId, setPrimary, reloadBots } = useApp();
   const chats = useAttentionChats();
   const unread = useTotalUnread();
@@ -43,6 +46,12 @@ export default function Home() {
   const reducedMotion = useReducedMotion();
   const onListScroll = useAnimatedScrollHandler({ onScroll: (event) => { scrollY.set(event.contentOffset.y); } });
   const toTop = useCallback(() => listRef.current?.scrollToOffset({ offset: 0, animated: !reducedMotion }), [reducedMotion]);
+  // The attention carousel collapses into its ring row only once the carousel itself reaches the top
+  // of the list, not after a fixed amount of Home scrolling: it sits below the masthead, search, main
+  // agent and metrics, so a fixed offset hid the cards (and their Open buttons) before they arrived.
+  const carouselTop = useSharedValue(0);
+  const carouselScroll = useDerivedValue(() => carouselScrollOffset(scrollY.get(), carouselTop.get()));
+  const toCarousel = useCallback(() => listRef.current?.scrollToOffset({ offset: carouselTop.get(), animated: !reducedMotion }), [carouselTop, reducedMotion]);
   const primary = bots.find((b) => b.id === primaryId) ?? bots[0];
   const query = q.trim().toLowerCase();
   const others = useMemo(() => (query
@@ -91,7 +100,7 @@ export default function Home() {
 
       <Animated.FlatList
         ref={listRef}
-        data={others} keyExtractor={(b) => b.id} keyboardShouldPersistTaps="handled"
+        data={others} keyExtractor={(b) => b.id} keyboardShouldPersistTaps="handled" extraData={themeMode}
         onScroll={onListScroll} scrollEventThrottle={16}
         ListHeaderComponent={<View style={{ paddingHorizontal: layout.gutter, gap: 18, paddingTop: 12 }}>
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
@@ -122,12 +131,12 @@ export default function Home() {
               <Metric value={approvalCount} label="Approvals" a11y={`${approvalCount} pending approvals`} icon={<ShieldCheck size={26} color={colors.coral} strokeWidth={1.75} />}
                 onPress={() => { const approval = attention.items.find((item) => item.kind === "approval"); if (approval) router.push(approval.destination.path as any); }} />
             </View>
-            {needsYou ? <View style={{ gap: 4 }}>
+            {needsYou ? <View style={{ gap: 4 }} onLayout={(e) => carouselTop.set(e.nativeEvent.layout.y)}>
               <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between" }}>
                 <Text accessibilityRole="header" style={[type.civic, { fontSize: 24, lineHeight: 28 }]}>Needs attention</Text>
                 <Eyebrow>{unread ? `${unread} unread` : "Live"}</Eyebrow>
               </View>
-              <AttentionCarousel items={attention.items} bots={bots} loading={attention.loading} scrollY={scrollY} onSelectRing={toTop}
+              <AttentionCarousel items={attention.items} bots={bots} loading={attention.loading} scrollY={carouselScroll} onSelectRing={toCarousel}
                 onOpen={(item) => { if (item.destination) router.push(item.destination.path as any); }} />
             </View> : null}
           </> : null}
@@ -209,6 +218,7 @@ function MainAgent({ bot, onLong }: { bot: Bot; onLong: (b: Bot) => void }) {
 /** DS AgentRow: one flat ruled row; subscribes to its own bot's slices only, so streaming in one chat
  *  doesn't re-render the list. */
 const BotRow = memo(function BotRow({ bot, onLong, primary }: { bot: Bot; onLong: (b: Bot) => void; primary: boolean }) {
+  useThemeMode();
   const n = useUnread(bot.id), preview = usePreview(bot.id), mood = useMood(bot.id), doing = useActivity(bot.id), at = useLastAt(bot.id);
   const st = botStatus(mood, { needsKey: bot.needsKey, doing });
   return (
@@ -224,7 +234,7 @@ const BotRow = memo(function BotRow({ bot, onLong, primary }: { bot: Bot; onLong
         <StatusChip status={st.status} label={st.status === "ready" ? (preview || bot.description || "Ready") : st.label} />
       </View>
       {n ? (
-        <View accessibilityLabel={`${n} unread`} style={{ minWidth: 22, height: 22, borderRadius: 2, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", backgroundColor: colors.coral }}>
+        <View accessibilityLabel={`${n} unread`} style={{ minWidth: 22, height: 22, borderRadius: 2, paddingHorizontal: 6, alignItems: "center", justifyContent: "center", backgroundColor: colors.coralSolid }}>
           <Text style={{ color: colors.onCoral, fontFamily: font.display, fontWeight: "700", fontSize: 13, lineHeight: 16 }}>{n > 99 ? "99+" : n}</Text>
         </View>
       ) : null}

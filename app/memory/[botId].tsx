@@ -11,10 +11,12 @@ import { useLoad } from "../../src/use-load";
 import { Button, ComingSoon, ErrorText, Field, Row, Screen, Section } from "../../src/ui/kit";
 import { colors, type } from "../../src/ui/theme";
 import { SkeletonRows } from "../../src/ui/motion";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const size = (n: number) => (n === 0 ? "empty" : n < 1024 ? `${n} bytes` : `${(n / 1024).toFixed(1)} KB`);
 
 export default function MemoryScreen() {
+  useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const { backend } = useApp();

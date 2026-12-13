@@ -20,6 +20,7 @@ import { Markdown, MarkedText } from "../../src/ui/markdown";
 import { ReactionBadge } from "../../src/ui/reactions";
 import { StepsRow } from "../../src/ui/steps-row";
 import { colors, radii, type } from "../../src/ui/theme";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const SUGGESTIONS: Record<string, string[]> = {
   default: ["What can you do?", "Plan my day", "Remember that I prefer 24-hour times"],
@@ -43,6 +44,7 @@ export class RowBoundary extends Component<{ children: ReactNode }, { failed: bo
   render() { return this.state.failed ? <Text style={[type.label, { color: colors.muted, paddingLeft: 6 }]}>This message couldn't be shown.</Text> : this.props.children; }
 }
 export const TurnRow = memo(function TurnRow({ turn, bot, time, fresh, highlight, onLong, onQuote, onRetry }: RowProps) {
+  useThemeMode();
   const { react, approve } = useApp();
   const reaction = useReaction(turn.id);
   const longPress = () => onLong(turn);
@@ -119,6 +121,7 @@ export function UserRow({ t: raw, time, reaction, longPress, unreact, quote, hig
   );
 }
 export const DayDivider = memo(function DayDivider({ label }: { label: string }) {
+  useThemeMode();
   return <Text accessibilityRole="header" style={[type.label, { alignSelf: "center", fontSize: 12, color: colors.dim, paddingVertical: 2 }]}>{label}</Text>;
 });
 export function JumpButton({ unseen, onPress, bottom }: { unseen: number; onPress: () => void; bottom: number }) {
@@ -126,12 +129,13 @@ export function JumpButton({ unseen, onPress, bottom }: { unseen: number; onPres
     <Reanimated.View entering={enter.pop} exiting={leave.pop} style={{ position: "absolute", bottom, alignSelf: "center" }}>
       <PressScale onPress={onPress} accessibilityRole="button" accessibilityLabel={unseen ? `Jump to the latest message, ${unseen} new` : "Jump to the latest message"} to={0.9} style={{ width: 48, height: 48, borderRadius: radii.inset, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.text }}>
         <ArrowDown size={22} color={colors.text} />
-        {unseen ? <View style={{ position: "absolute", top: -6, right: -6, minWidth: 20, height: 20, borderRadius: 2, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", backgroundColor: colors.coral }}><Text style={{ color: colors.actionForeground, fontSize: 11, fontWeight: "700" }}>{unseen > 99 ? "99+" : unseen}</Text></View> : null}
+        {unseen ? <View style={{ position: "absolute", top: -6, right: -6, minWidth: 20, height: 20, borderRadius: 2, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", backgroundColor: colors.coralSolid }}><Text style={{ color: colors.actionForeground, fontSize: 11, fontWeight: "700" }}>{unseen > 99 ? "99+" : unseen}</Text></View> : null}
       </PressScale>
     </Reanimated.View>
   );
 }
 export const Header = memo(function Header({ bot, top, onMenu }: { bot: Bot; top: number; onMenu: () => void }) {
+  useThemeMode();
   const mood = useMood(bot.id, true);
   const status = moodLabel(mood, { reconnecting: useReconnecting(bot.id), approval: useHasApproval(bot.id) });
   const circle = { width: 48, height: 48, borderRadius: radii.inset, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.rule } as const;

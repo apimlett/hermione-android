@@ -11,8 +11,10 @@ import { useLoad } from "../../src/use-load";
 import { Button, Empty, ErrorText, Field, Row, Screen, Section } from "../../src/ui/kit";
 import { SkeletonRows } from "../../src/ui/motion";
 import { colors } from "../../src/ui/theme";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 export default function HistoryScreen() {
+  useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const { backend } = useApp();

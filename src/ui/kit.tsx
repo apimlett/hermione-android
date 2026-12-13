@@ -10,11 +10,13 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Bot } from "../backend";
 import { BotFace, type FaceMood } from "./bot-face";
 import { colors, font, hit, layout, medium, radii, type } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 /** A bot's animated face (see bot-face.tsx). Seed = bot id, so personality stays stable on rename. */
 export const Avatar = memo(function Avatar({ bot, size = 36, busy = false, mood, animate = true, badge = true, poke }: {
   bot: Pick<Bot, "emoji" | "color" | "color2" | "shape" | "eyes"> & { id?: string; name?: string }; size?: number; busy?: boolean; mood?: FaceMood; animate?: boolean; badge?: boolean; poke?: number;
 }) {
+  useThemeMode();
   return <BotFace seed={bot.id ?? slug(bot.name ?? "")} color={bot.color} color2={bot.color2} shape={bot.shape} eyes={bot.eyes} emoji={bot.emoji} size={size} mood={mood ?? (busy ? "thinking" : "idle")} animate={animate} badge={badge} poke={poke} />;
 });
 
@@ -208,7 +210,7 @@ export function Chip({ label, selected, onPress }: { label: string; selected?: b
   return (
     <Pressable onPress={onPress && (() => { tapHaptic(); onPress(); })} hitSlop={6} accessibilityRole="button" accessibilityState={{ selected: !!selected }}
       style={({ pressed }) => ({ minHeight: 36, justifyContent: "center", paddingHorizontal: 12, paddingVertical: 7, borderRadius: radii.chip, borderWidth: 1,
-      borderColor: selected ? colors.coral : colors.rule, backgroundColor: selected ? colors.coral : pressed ? colors.surfaceAlt : colors.surface })}>
+      borderColor: selected ? colors.coralSolid : colors.rule, backgroundColor: selected ? colors.coralSolid : pressed ? colors.surfaceAlt : colors.surface })}>
       <Text style={{ fontFamily: font.medium, ...medium, fontSize: 13, color: selected ? colors.onCoral : colors.text }}>{label}</Text>
     </Pressable>
   );
@@ -285,7 +287,7 @@ export function BottomNav({ active, items, bottomInset }: { active: string; bott
           <Pressable key={it.key} onPress={it.onPress} accessibilityRole="tab" accessibilityState={{ selected: on }} accessibilityLabel={it.label}
             style={({ pressed }) => ({ flex: 1, minHeight: layout.bottomNav, alignItems: "center", justifyContent: "center", gap: 4,
               borderLeftWidth: i && !on ? layout.rule : 0, borderLeftColor: colors.rule,
-              backgroundColor: on ? colors.coral : pressed ? colors.surfaceAlt : "transparent" })}>
+              backgroundColor: on ? colors.coralSolid : pressed ? colors.surfaceAlt : "transparent" })}>
             {it.icon(fg)}
             <Text numberOfLines={1} style={[type.eyebrow, { fontSize: 10, letterSpacing: 1.2, color: fg }]}>{it.label}</Text>
           </Pressable>

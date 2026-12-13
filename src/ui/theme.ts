@@ -13,6 +13,9 @@ const light = {
   canvas: "#F4F0E6", surface: "#FBF8F0", surfaceAlt: "#EAE5DB",
   ink: "#181818", inkMuted: "#66645F",
   coral: "#FF4438", coralPressed: "#DE332A", onCoral: "#FFFFFF", coralText: "#C42B21",
+  // Fill behind small white text (chips, nav labels, counts): white on it is 5.6:1. Plain coral is
+  // only 3.4:1 with white, enough for large labels and icons but not for small text.
+  coralSolid: "#C42B21",
   rule: "#C9C5BA", ruleStrong: "#8E8B83", focus: "#2455A4",
   ready: "#32986B", running: "#E4B600", waiting: "#D48427", failed: "#C93F40", offline: "#6C7C8B",
   readyText: "#1F7A52", runningText: "#7A6200", waitingText: "#9A5A12", failedText: "#A8302F", offlineText: "#536170",
@@ -29,6 +32,7 @@ const dark: typeof light = {
   canvas: "#141413", surface: "#1D1C1A", surfaceAlt: "#262522",
   ink: "#F4F0E6", inkMuted: "#A9A59B",
   coral: "#FF5A4F", coralPressed: "#E8483D", onCoral: "#FFFFFF", coralText: "#FF6B5F",
+  coralSolid: "#C42B21",
   rule: "#3A3833", ruleStrong: "#5E5B54", focus: "#7FA6E8",
   ready: "#4CC38A", running: "#E4B600", waiting: "#F0A04B", failed: "#F07070", offline: "#93A3B2",
   readyText: "#4CC38A", runningText: "#E4B600", waitingText: "#F0A04B", failedText: "#F07070", offlineText: "#93A3B2",
@@ -40,7 +44,8 @@ const dark: typeof light = {
 };
 
 export const colors = { ...light };
-export function setTheme(mode: "light" | "dark") {
+export type ThemeMode = "light" | "dark";
+export function setTheme(mode: ThemeMode) {
   Object.assign(colors, mode === "light" ? light : dark);
   for (const style of Object.values(type)) (style as { color: string }).color = colors.text;
   type.label.color = colors.muted;

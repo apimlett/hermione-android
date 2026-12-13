@@ -12,6 +12,7 @@ import { setPrefs, usePrefs } from "../src/prefs";
 import { canUseAppLock } from "../src/ui/app-lock";
 import { Avatar, Chip, Row, Screen, Section, Toggle } from "../src/ui/kit";
 import { colors, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const QUIET: { label: string; v: [number | null, number | null] }[] = [
   { label: "Off", v: [null, null] }, { label: "10 PM–7 AM", v: [22, 7] }, { label: "11 PM–8 AM", v: [23, 8] }, { label: "9 PM–7 AM", v: [21, 7] },
@@ -19,6 +20,7 @@ const QUIET: { label: string; v: [number | null, number | null] }[] = [
 const RATES = [0.8, 1, 1.2, 1.5];
 
 export default function Preferences() {
+  useThemeMode();
   const { config, demo, bots, primaryId, setPrimary, backend } = useApp();
   const p = usePrefs((x) => x);
   const [lockNote, setLockNote] = useState<string | null>(null);

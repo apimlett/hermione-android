@@ -6,8 +6,10 @@ import { Pressable, Text, View } from "react-native";
 import { tapHaptic } from "./haptics";
 import { Markdown } from "./markdown";
 import { colors, radii, type } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 export const NoticeChip = memo(function NoticeChip({ title, body, time }: { title: string; body: string; time?: string }) {
+  useThemeMode();
   const [open, setOpen] = useState(false);
   const Chevron = open ? ChevronDown : ChevronRight;
   return (

@@ -11,8 +11,10 @@ import { Button, Chip, ComingSoon, Empty, ErrorText, Field, Row, Screen, Section
 import { colors, font, type } from "../../src/ui/theme";
 import { SkeletonRows } from "../../src/ui/motion";
 import { toast } from "../../src/ui/toast";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 export default function McpScreen() {
+  useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const { backend } = useApp();

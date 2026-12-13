@@ -13,10 +13,12 @@ import { colors, type } from "../src/ui/theme";
 import { SkeletonRows } from "../src/ui/motion";
 import { tapHaptic } from "../src/ui/haptics";
 import { toast } from "../src/ui/toast";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const PRESETS = [["Every morning", "0 8 * * *"], ["Weekdays 9:00", "0 9 * * 1-5"], ["Hourly", "0 * * * *"], ["Sundays", "0 10 * * 0"]];
 
 export default function Routines() {
+  useThemeMode();
   // ?job=<id> (with ?bot=) opens one routine, e.g. from Home's "routine failed"; ?failed=1 shows only failed ones.
   const { bot: initial, job: focus, failed } = useLocalSearchParams<{ bot?: string; job?: string; failed?: string }>();
   const [onlyFailed, setOnlyFailed] = useState(failed === "1");

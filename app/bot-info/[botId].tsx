@@ -15,10 +15,12 @@ import { Button, TapFace, ComingSoon, ErrorText, Field, Row, Screen, Section, St
 import { ModelPicker } from "../../src/ui/model-picker";
 import { SkeletonRows } from "../../src/ui/motion";
 import { colors, radii, type } from "../../src/ui/theme";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const fmt = (n: number) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(n));
 
 export default function BotInfo() {
+  useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const { backend, reloadBots, primaryId, setPrimary } = useApp();
