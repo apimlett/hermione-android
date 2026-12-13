@@ -124,7 +124,8 @@ export default function BotChatScreen() {
         if (running && steerable(running)) void onSteer(a.text); else setNote("Nothing is running. Send it as a normal message instead.");
         return "done";
       case "approve":
-        if (lastAssistant?.approval && lastAssistant.status === "streaming") void approve(bot, lastAssistant.id, a.choice);
+        if (lastAssistant?.approval && lastAssistant.status === "streaming")
+          approve(bot, lastAssistant.id, a.choice).catch((e: any) => setNote(String(e?.message ?? e)));
         else setNote("Nothing is waiting for your OK.");
         return "done";
       case "model": setModelQuery(a.query); setModelSheet(true); return "done";

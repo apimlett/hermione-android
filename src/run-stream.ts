@@ -87,6 +87,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
   let currentRun: string | undefined;
   let nudging = false;
   let controlsShown = "";
+  let promptsShown = new Map<string, number>();
   function unknown(st: any): boolean {
     if (st?.status !== "unknown") return false;
     emit({ type: "done", status: "unknown", code: "unknown_execution", error: "Recovery required: Hermes lost track of this execution. It may have performed work. Resolve the unknown run on Hermes before sending more work; do not retry it blindly." });
@@ -99,6 +100,15 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
     const raw = JSON.stringify(controls);
     if (raw === controlsShown) return;
     controlsShown = raw;
+    // A prompt that was pending and is no longer listed was answered (possibly on another surface):
+    // drop it from the phone too, in case its *.settled event was missed while reconnecting.
+    const now = new Map<string, number>();
+    for (const control of controls) {
+      const id = control?.request_id ?? control?.prompt_id ?? control?.id;
+      if (typeof id === "string") now.set(id, Number(control?.execution_generation ?? 0));
+    }
+    for (const [id, generation] of promptsShown) if (!now.has(id)) emit({ type: "settled", requestId: id, generation });
+    promptsShown = now;
     for (const control of controls) {
       if (control?.kind === "approval" || control?.kind === "clarify")
         toAction(`${control.kind}.request`, JSON.stringify({ run_id: runId, ...control })).forEach(emit);

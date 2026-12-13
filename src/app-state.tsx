@@ -4,7 +4,7 @@ import { type Backend, type Bot, CommandError, type CommandResult } from "./back
 import { AppState } from "react-native";
 import { buildInput, canSteer, runningTurn } from "./chat-tools";
 import { notifyApproval, notifyDone } from "./notify";
-import { type AssistantTurn, applyStream, initialTurn, type HistoryMessage, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
+import { type AssistantTurn, applyStream, initialTurn, type HistoryMessage, offeredChoices, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
 import type { StreamHandle } from "./hermes";
 import { newRunKey } from "./run-stream";
 import { doneHaptic } from "./ui/haptics";
@@ -212,7 +212,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!client.clarify) throw new Error("This server can't accept clarification answers from the phone yet.");
       await client.clarify(submitted.runId!, submitted.requestId, submitted.generation, choice);
     } else {
-      if (!["once", "session", "always", "deny"].includes(choice)) throw new Error("Invalid approval choice");
+      const offered = offeredChoices(submitted);
+      if (!offered.includes(choice as ApprovalChoice)) {
+        // Hermes refuses an unlisted choice (400 invalid_params), so don't send it at all.
+        throw new Error(`This request can only be answered with ${offered.map((c) => (c === "once" ? "Allow" : c === "deny" ? "Deny" : c === "session" ? "Allow for this chat" : "Always allow")).join(" or ")}.`);
+      }
       await client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
     }
     patchTurn(bot.id, turnId, (x) => x.approval && x.approval.runId === submitted.runId

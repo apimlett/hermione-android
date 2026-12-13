@@ -1,7 +1,18 @@
 // Local Hermes chat types + a pure reducer for one streamed assistant turn (unit-tested).
 export type Step = { id: string; tool: string; status: "running" | "completed" | "failed"; preview?: string; result?: string };
-/** Hermes /v1/runs/{id}/approval choices ("session"/"always" are refused in shared rooms). */
+/** Hermes /v1/runs/{id}/approval choices. Each prompt lists the ones it accepts (`choices`): protected
+ *  instruction files and file edits accept only once/deny, and Hermes refuses any other with 400
+ *  invalid_params (gateway/session_pending_controls.py). Offer and send only what the prompt lists. */
 export type ApprovalChoice = "once" | "session" | "always" | "deny";
+export const APPROVAL_CHOICES: readonly ApprovalChoice[] = ["once", "session", "always", "deny"];
+/** A prompt that doesn't list its choices gets the two every approval accepts. */
+export const SAFE_APPROVAL_CHOICES: readonly ApprovalChoice[] = ["once", "deny"];
+export function approvalChoices(raw: unknown): ApprovalChoice[] {
+  if (!Array.isArray(raw)) return [...SAFE_APPROVAL_CHOICES];
+  return APPROVAL_CHOICES.filter((c) => raw.includes(c));
+}
+/** The choices an approval card may offer (clarifications are free-form and not covered here). */
+export const offeredChoices = (a: Pick<Approval, "choices">): ApprovalChoice[] => approvalChoices(a.choices);
 export type Approval = { runId?: string; requestId: string; generation: number; title: string; detail?: string;
   kind?: "clarify"; choices?: string[]; multiSelect?: boolean };
 // "queued": the profile's Bot Chat is busy in another client; the reply lands in the history later.
@@ -60,6 +71,8 @@ export type TurnAction =
   | { type: "interim"; text: string; alreadyStreamed: boolean }
   | { type: "tool"; phase: "started" | "completed" | "failed"; tool: string; preview?: string }
   | { type: "approval"; approval: Approval }
+  /** The prompt was answered (here or on another surface, e.g. Desktop or the Webapp). */
+  | { type: "settled"; requestId: string; generation: number }
   | { type: "run"; runId: string }
   | { type: "thought"; text: string }
   | { type: "reconnecting" } | { type: "reconnected" }
@@ -83,6 +96,9 @@ export function reduce(t: AssistantTurn, a: TurnAction): AssistantTurn {
       return t.reconnecting ? { ...t, reconnecting: false } : t;
     case "approval":
       return { ...t, approval: { ...a.approval, runId: a.approval.runId ?? t.runId } };
+    case "settled":
+      return t.approval && t.approval.requestId === a.requestId && t.approval.generation === a.generation
+        ? { ...t, approval: undefined } : t;
     case "tool": {
       if (a.phase === "started")
         return { ...t, steps: [...t.steps, { id: `${t.steps.length}`, tool: a.tool, status: "running", preview: a.preview }] };
@@ -176,9 +192,14 @@ export function toAction(event: string, raw: string): TurnAction[] {
   }
   else if (event.startsWith("approval.request")) {
     const requestId = s("request_id", "prompt_id", "id");
+    // `kind` is the literal "approval" on the canonical path: never use it as the card title.
     if (requestId)
       out.push({ type: "approval", approval: { runId, requestId, generation: Number(d?.execution_generation ?? 0),
-        title: s("title", "tool", "kind") ?? "Approval needed", detail: s("command", "description", "preview", "reason") } });
+        title: s("title", "tool") ?? s("description") ?? "Approval needed",
+        detail: s("command", "description", "preview", "reason"), choices: approvalChoices(d?.choices) } });
+  } else if (event === "approval.settled" || event === "clarify.settled") {
+    const requestId = s("request_id", "prompt_id", "id");
+    if (requestId) out.push({ type: "settled", requestId, generation: Number(d?.execution_generation ?? 0) });
   } else if (/^run\.(completed|failed|cancelled)$/.test(event)) {
     // /v1/runs: run.completed carries the final `output` (authoritative over the streamed deltas).
     if (event === "run.completed" && s("output")) out.push({ type: "final", text: s("output")! });

@@ -67,8 +67,21 @@ for (const mode of ['poll', 'reconnect', 'foreground']) {
       if (mode === 'foreground') { o.handle.quiet(true); o.handle.quiet(false); o.handle.nudge(); await pause(); }
       const prompts = o.actions.filter(a => a.type === 'approval');
       assert.equal(prompts.length, 1);
-      assert.deepEqual(prompts[0].approval, { runId: 'r1', requestId: 'prompt-7', generation: 7, title: 'approval', detail: 'example command' });
+      assert.deepEqual(prompts[0].approval, { runId: 'r1', requestId: 'prompt-7', generation: 7, title: 'Approval needed', detail: 'example command', choices: ['once', 'deny'] });
       assert.equal(o.actions.some(a => a.type === 'done'), false);
     } finally { o.handle(); }
   });
 }
+test('a pending approval that disappears from the polled snapshot is settled on the phone', async () => {
+  const snapshot = { status: 'waiting_for_approval', pending_controls: [approval] };
+  const o = observer('poll', snapshot);
+  try {
+    await pause();
+    assert.ok(o.actions.some(a => a.type === 'approval'));
+    assert.equal(o.actions.some(a => a.type === 'settled'), false);
+    snapshot.status = 'running'; snapshot.pending_controls = []; // answered in Desktop / the Webapp
+    await pause(40);
+    const settled = o.actions.filter(a => a.type === 'settled');
+    assert.deepEqual(settled, [{ type: 'settled', requestId: 'prompt-7', generation: 7 }]);
+  } finally { o.handle(); }
+});

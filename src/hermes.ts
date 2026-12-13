@@ -181,6 +181,8 @@ export class HermesClient implements ChatClient {
 
   /** Approve/deny a pending tool call (identity comes from GET /v1/runs/{id}.pending_controls). */
   approve(runId: string, requestId: string, executionGeneration: number, choice: ApprovalChoice) {
+    // JSON.stringify drops an undefined field, and Hermes refuses a body without request_id.
+    if (!requestId) throw new Error("This approval has no request id; refresh the chat and try again.");
     return this.json(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
       method: "POST",
       body: { request_id: requestId, execution_generation: executionGeneration, choice },

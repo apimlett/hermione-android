@@ -111,7 +111,7 @@ test('clarification card offers choices and a typed answer without approval butt
     react: { useState: initial => { const i = index++; if (!(i in values)) values[i] = initial; return [values[i], v => { values[i] = v; }]; } },
     'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react-native': { ShieldQuestion: 'Icon' },
     'react-native': Object.fromEntries(['ActivityIndicator', 'Pressable', 'Text', 'TextInput', 'View'].map(x => [x, x])),
-    './haptics': { tapHaptic() {} }, './theme': { colors: {}, font: {}, radii: {}, type: {} },
+    './haptics': { tapHaptic() {} }, './theme': { colors: {}, font: {}, radii: {}, type: {} }, '../chat-model': model,
   });
   const props = { approval: { kind: 'clarify', title: 'Which folder?', choices: ['A', 'B'] }, respond: async answer => calls.push(answer) };
   function render() {
