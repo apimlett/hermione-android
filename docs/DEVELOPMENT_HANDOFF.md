@@ -9,8 +9,8 @@ Verified with Node v24.20.0:
 ```bash
 npm ci --ignore-scripts --legacy-peer-deps   # regenerate node_modules; never copy it between machines
 npm run typecheck                            # tsc --noEmit: clean
-npm test                                     # 149 tests: 141 pass, 8 skipped (bridge integration), 0 fail
-HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test   # 149 tests: 149 pass
+npm test                                     # 191 tests: 181 pass, 10 skipped (bridge integration), 0 fail
+HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test   # 191 tests: 191 pass
 npm run test:poc                             # all pass
 ```
 
@@ -75,6 +75,7 @@ Alternatives inspected and rejected are listed in [../POC_README.md](../POC_READ
 - **Identity and distribution:** `app.json` (name, placeholder package, scheme, versions, OTA disabled, `allowBackup: false`, blocked storage and overlay permissions, EAS project and owner removed), `app.config.js` (local application-ID override) and `package.json` (name, version, `test:poc`, restore lifecycle removed). The upstream GitHub workflows were moved to `docs/upstream-*.yml.disabled`. Vendored agent skills are untracked.
 - **Connection boundary:** `src/poc-policy.ts`, plus changes to `src/config.ts`, `src/secure.ts` (no web secret storage), `app/settings.tsx` and `app/index.tsx` (offline-demo entry, onboarding).
 - **Live controls:** `src/hermes.ts`, `src/run-stream.ts`, `src/live-backend.ts`, `src/app-state.tsx`, `src/app-state-hooks.ts`, `src/chat-model.ts` and `src/ui/approval-card.tsx`. These recover pending approvals and clarifications, match controls by run, request, generation and kind, keep observing after a failed Stop, and label unknown execution without replaying it.
+- **Shared Bot Chat:** `src/gateway-chat.ts` (new), `src/live-backend.ts` and `src/bridge.ts`. Chat uses the profile's canonical Bot Chat over the gateway protocol through the bridge relay when the bridge offers it; see [prd/shared-conversation.md](prd/shared-conversation.md).
 - **Bridge scope in UI:** `app/new-bot.tsx` creates `mobile-` profiles. `app/bot/bits.tsx` was also changed.
 - **Voice disabled:** `src/ui/dictation.ts` and `app/call/[botId].tsx`.
 - **Tests:** existing tests adapted, plus `test/poc-*.test.mjs` and `test/native-storage-shim.mjs`.
@@ -96,6 +97,7 @@ Alternatives inspected and rejected are listed in [../POC_README.md](../POC_READ
 - Mutations through the app against real data: create a `mobile-` bot, routines, skills and toolsets, MCP and plugin installs, memory and persona writes.
 - Notifications, background delivery and Android lifecycle resilience.
 - Multimodal sends (images or inlined text files) against a live server.
+- The shared Bot Chat against a live bridge and gateway, and on a device (fixture tests only).
 - Native artefacts: not implemented. See [prd/native-artefacts.md](prd/native-artefacts.md).
 
 ## Release blockers
