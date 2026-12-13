@@ -6,7 +6,7 @@
 import { ShieldQuestion } from "lucide-react-native";
 import { useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
-import { type Approval, type ApprovalChoice, offeredChoices } from "../chat-model";
+import { type Approval, type ApprovalChoice, CHOICE_LABELS, offeredChoices } from "../chat-model";
 import { tapHaptic } from "./haptics";
 import { colors, font, radii, type } from "./theme";
 
@@ -64,14 +64,14 @@ export function ApprovalCard({ approval, respond, onEdit }: { approval: Approval
       ) : null}
       {/* Only the choices Hermes listed for this prompt: it refuses any other (400 invalid_params). */}
       <View style={{ flexDirection: "row", gap: 8 }}>
-        {has("deny") ? <ChoiceButton label="Deny" busy={sending === "deny"} disabled={busy} onPress={() => answer("deny")} /> : null}
+        {has("deny") ? <ChoiceButton label={CHOICE_LABELS.deny} busy={sending === "deny"} disabled={busy} onPress={() => answer("deny")} /> : null}
         {onEdit && has("deny") ? <ChoiceButton label="Edit" busy={false} disabled={busy} onPress={() => { void answer("deny"); onEdit(approval.detail ?? approval.title); }} /> : null}
-        {has("once") ? <ChoiceButton label="Allow" primary busy={sending === "once"} disabled={busy} onPress={() => answer("once")} /> : null}
+        {has("once") ? <ChoiceButton label={CHOICE_LABELS.once} primary busy={sending === "once"} disabled={busy} onPress={() => answer("once")} /> : null}
       </View>
       {has("session") || has("always") ? (
         <View style={{ flexDirection: "row", gap: 8, justifyContent: "center" }}>
-          {has("session") ? <LinkChoice label="Allow for this chat" busy={sending === "session"} disabled={busy} onPress={() => answer("session")} /> : null}
-          {has("always") ? <LinkChoice label="Always allow" busy={sending === "always"} disabled={busy} onPress={() => answer("always")} /> : null}
+          {has("session") ? <LinkChoice label={CHOICE_LABELS.session} busy={sending === "session"} disabled={busy} onPress={() => answer("session")} /> : null}
+          {has("always") ? <LinkChoice label={CHOICE_LABELS.always} busy={sending === "always"} disabled={busy} onPress={() => answer("always")} /> : null}
         </View>
       ) : null}
       {failed ? <Text accessibilityLiveRegion="polite" style={[type.bodySm, { color: colors.danger }]}>Hermes didn't get that answer: {failed}. The run is still waiting; try again.</Text> : null}

@@ -94,6 +94,12 @@ export const notifyApproval = (bot: Bot, turnId: string, a: Approval) => {
     categoryIdentifier: APPROVAL, data: { botId: bot.id, turnId, approval: true } }, `approval-${bot.id}-${turnId}`);
 };
 
+/** Removes a turn's "needs your OK" notification once its prompt is answered (here or elsewhere). */
+export const dismissApproval = (bot: Bot, turnId: string) => {
+  if (Platform.OS === "web") return;
+  void Notifications.dismissNotificationAsync(`approval-${bot.id}-${turnId}`).catch(() => {});
+};
+
 export type NotificationTap = { botId: string; turnId?: string; choice?: "once" | "deny" };
 
 /** Taps and button presses. `choice` is set when Allow once / Deny was pressed on an approval. */

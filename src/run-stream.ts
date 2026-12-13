@@ -83,7 +83,15 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
   // Nothing is reported after the turn's terminal action (a resume-time status check can finish the
   // turn while a stream is still winding down).
   let ended = false;
-  const emit = (a: TurnAction) => { if (ended) return; if (a.type === "done") ended = true; o.onAction(a); };
+  const emit = (a: TurnAction) => {
+    if (ended) return;
+    if (a.type === "done") ended = true;
+    // Remember every prompt shown, however it arrived (stream or snapshot), so a later snapshot that
+    // no longer lists it settles it even when its *.settled event was lost with the stream.
+    if (a.type === "approval") promptsShown.set(a.approval.requestId, a.approval.generation);
+    if (a.type === "settled") promptsShown.delete(a.requestId);
+    o.onAction(a);
+  };
   let currentRun: string | undefined;
   let nudging = false;
   let controlsShown = "";
@@ -107,8 +115,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
       const id = control?.request_id ?? control?.prompt_id ?? control?.id;
       if (typeof id === "string") now.set(id, Number(control?.execution_generation ?? 0));
     }
-    for (const [id, generation] of promptsShown) if (!now.has(id)) emit({ type: "settled", requestId: id, generation });
-    promptsShown = now;
+    for (const [id, generation] of [...promptsShown]) if (!now.has(id)) emit({ type: "settled", requestId: id, generation });
     for (const control of controls) {
       if (control?.kind === "approval" || control?.kind === "clarify")
         toAction(`${control.kind}.request`, JSON.stringify({ run_id: runId, ...control })).forEach(emit);

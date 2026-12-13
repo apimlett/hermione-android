@@ -3,8 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { type Backend, type Bot, CommandError, type CommandResult } from "./backend";
 import { AppState } from "react-native";
 import { buildInput, canSteer, runningTurn } from "./chat-tools";
-import { notifyApproval, notifyDone } from "./notify";
-import { type AssistantTurn, applyStream, initialTurn, type HistoryMessage, offeredChoices, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
+import { dismissApproval, notifyApproval, notifyDone } from "./notify";
+import { type AssistantTurn, applyStream, CHOICE_LABELS, initialTurn, type HistoryMessage, offeredChoices, parseMessages, recoverReply, reduce, retryReusesKey, type ApprovalChoice, type Turn, type TurnAction } from "./chat-model";
 import type { StreamHandle } from "./hermes";
 import { newRunKey } from "./run-stream";
 import { doneHaptic } from "./ui/haptics";
@@ -134,6 +134,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       aborts.current[bot.id] = backend.chat(bot).streamTurn(sid, input, (a) => {
         if (ended) return;
         if (a.type === "approval" && a.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, aid, a.approval);
+        // Answered here or on another surface: a leftover "needs your OK" notification would only fail when tapped.
+        if (a.type === "settled") dismissApproval?.(bot, aid);
         if (a.type === "delta") acc += a.text;
         if (a.type === "final" && a.text) acc = a.text;
         if (a.type === "done") {
@@ -215,10 +217,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const offered = offeredChoices(submitted);
       if (!offered.includes(choice as ApprovalChoice)) {
         // Hermes refuses an unlisted choice (400 invalid_params), so don't send it at all.
-        throw new Error(`This request can only be answered with ${offered.map((c) => (c === "once" ? "Allow" : c === "deny" ? "Deny" : c === "session" ? "Allow for this chat" : "Always allow")).join(" or ")}.`);
+        throw new Error(`This request can only be answered with ${offered.map((c) => CHOICE_LABELS[c]).join(" or ")}.`);
       }
       await client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
     }
+    dismissApproval?.(bot, turnId);
     patchTurn(bot.id, turnId, (x) => x.approval && x.approval.runId === submitted.runId
       && x.approval.requestId === submitted.requestId
       && x.approval.generation === submitted.generation

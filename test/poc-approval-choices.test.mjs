@@ -18,7 +18,7 @@ function load(path, mocks = {}) {
   }, module, module.exports);
   return module.exports;
 }
-function app(client, background = false) {
+function app(client, background = false, notify = null) {
   const notifications = [];
   let stateIndex = 0, aborted = 0, callback;
   let chats = {};
@@ -34,7 +34,7 @@ function app(client, background = false) {
   const module = load('src/app-state.tsx', {
     react: { useState: initial => [stateIndex++ === 1 ? {} : initial, noop], useRef: v => ({ current: v === true && background ? false : v }), useCallback: f => f, useMemo: f => f(), useEffect: noop },
     'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-native': { AppState: {} },
-    './backend': {}, './chat-tools': { buildInput: x => x }, './notify': { notifyApproval: (...args) => notifications.push(args) }, './chat-model': model,
+    './backend': {}, './chat-tools': { buildInput: x => x }, './notify': notify ?? { notifyApproval: (...args) => notifications.push(args) }, './chat-model': model,
     './run-stream': { newRunKey: () => 'key' }, './ui/haptics': {}, './config': {},
     './demo-backend': { DemoBackend: class {} }, './live-backend': { LiveBackend: class { constructor() { return backend; } } },
     './secure': {}, './notices': {}, './history-turns': {}, './files': {}, './slash': {}, './app-state-hooks': hooks,
@@ -134,4 +134,43 @@ test('a once/deny prompt (protected AGENTS.md write) shows no "Allow for this ch
 test('a prompt offering every choice still shows all four answers', () => {
   const labels = renderCard({ runId: 'r', requestId: 'p', generation: 0, title: 'rm -rf build', choices: ['once', 'session', 'always', 'deny'] });
   assert.deepEqual(labels, ['Deny', 'Edit', 'Allow', 'Allow for this chat', 'Always allow']);
+});
+
+test('an empty or all-unknown choices list still offers Allow and Deny', () => {
+  assert.deepEqual(approvalOf(ev('approval.request', { run_id: 'r', prompt_id: 'p', choices: [] })).choices, ['once', 'deny']);
+  assert.deepEqual(approvalOf(ev('approval.request', { run_id: 'r', prompt_id: 'p', choices: ['approve_v2'] })).choices, ['once', 'deny']);
+});
+
+test('a blank description never becomes a blank title', () => {
+  const a = approvalOf(ev('approval.request', { run_id: 'r', prompt_id: 'p', kind: 'approval', command: 'rm -rf build', description: '', choices: ['once', 'deny'] }));
+  assert.equal(a.title, 'Approval needed');
+  assert.equal(a.detail, 'rm -rf build');
+});
+
+test('settled clears a card on an earlier sealed segment of the same reply', () => {
+  const req = approvalOf(ev('approval.request', { run_id: 'r1', prompt_id: 'p1', execution_generation: 1, choices: ['once', 'deny'] }));
+  let id = 0; const fresh = () => `f${++id}`;
+  let turns = [{ ...model.initialTurn('a'), runId: 'r1' }];
+  turns = model.applyStream(turns, 'a', [{ type: 'delta', text: 'Working' }, { type: 'approval', approval: req }], fresh);
+  // A tool starting after streamed text seals that segment (with its card) and opens a new one.
+  turns = model.applyStream(turns, 'a', [{ type: 'tool', phase: 'started', tool: 'terminal' }], fresh);
+  assert.equal(turns.length, 2);
+  assert.ok(turns[0].approval, 'card is on the sealed segment');
+  turns = model.applyStream(turns, 'a', [{ type: 'settled', requestId: 'p1', generation: 1 }], fresh);
+  assert.ok(turns.every(t => !t.approval));
+});
+
+test('the approval notification is dismissed when the prompt settles or is answered', async () => {
+  const dismissed = [];
+  const client = { approve: async () => {} };
+  const notify = { notifyApproval() {}, dismissApproval: (bot, turnId) => dismissed.push([bot.id, turnId]) };
+  const s = app(client, false, notify);
+  const bot = { id: 'b' };
+  await s.ctx.send(bot, 'hi');
+  const turnId = s.chats().b.turns.at(-1).id;
+  s.emit({ type: 'settled', requestId: 'p0', generation: 0 });
+  assert.deepEqual(dismissed, [['b', turnId]]);
+  s.emit({ type: 'approval', approval: { runId: 'r1', requestId: 'p1', generation: 0, title: 'x', choices: ['once', 'deny'] } });
+  await s.ctx.approve(bot, turnId, 'once');
+  assert.deepEqual(dismissed, [['b', turnId], ['b', turnId]]);
 });

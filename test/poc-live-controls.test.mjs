@@ -85,3 +85,23 @@ test('a pending approval that disappears from the polled snapshot is settled on 
     assert.deepEqual(settled, [{ type: 'settled', requestId: 'prompt-7', generation: 7 }]);
   } finally { o.handle(); }
 });
+test('a prompt learned from the stream is settled when a later polled snapshot no longer lists it', async () => {
+  // The stream delivers approval.request, then dies before approval.settled; polling takes over.
+  const actions = [];
+  let connects = 0;
+  const snapshot = { status: 'running', pending_controls: [] };
+  const enc = new TextEncoder();
+  const frame = `event: approval.request\ndata: ${JSON.stringify({ run_id: 'r1', ...approval })}\n\n`;
+  const handle = followRun({ url: p => p, headers: x => x ?? {}, fetch: async (url, init) => {
+    if (init.method === 'POST') return json({ run_id: 'r1' });
+    if (!url.endsWith('/events')) return json(snapshot);
+    if (++connects === 1) return new Response(new ReadableStream({ start(c) { c.enqueue(enc.encode(frame)); c.close(); } }));
+    return new Response('', { status: 404 });
+  } }, { sessionId: 's1', input: 'hi', key: 'key1', backoff: [1], pollMs: 5, stallMs: 10000,
+    onAction: a => actions.push(a), onNoRunsApi() { assert.fail('must not replay via legacy'); } });
+  try {
+    await pause(80);
+    assert.ok(actions.some(a => a.type === 'approval' && a.approval.requestId === 'prompt-7'), 'prompt arrived over the stream');
+    assert.deepEqual(actions.filter(a => a.type === 'settled'), [{ type: 'settled', requestId: 'prompt-7', generation: 7 }]);
+  } finally { handle(); }
+});
