@@ -9,15 +9,14 @@ execSync('./node_modules/.bin/esbuild test/attention-geometry-entry.ts --bundle 
 const g = await import('../node_modules/.cache/hm-test/attention-geometry.js?ds-fixes');
 const src = (f) => readFileSync(f, 'utf8');
 
-test('attention cards stay full size until the carousel itself reaches the top of Home', () => {
-  const top = 420; // carousel below masthead, search, main agent and metrics
-  for (const listOffset of [0, 56, 104, 300, top])
-    assert.equal(g.ringSelectionFromScrollOffset(g.carouselScrollOffset(listOffset, top), 3, 0).compact, false, `offset ${listOffset}`);
-  assert.equal(g.ringSelectionFromScrollOffset(g.carouselScrollOffset(top + g.MORPH_END_OFFSET, top), 3, 0).compact, true);
-  assert.equal(g.carouselScrollOffset(10, 420), 0);
-  const home = src('app/index.tsx');
-  assert.match(home, /scrollY=\{carouselScroll\}/, 'carousel gets the carousel-relative offset');
-  assert.match(home, /onLayout=\{\(e\) => carouselTop\.set\(e\.nativeEvent\.layout\.y\)\}/);
+test('attention cards scroll with Home and never stop responding to taps', () => {
+  // The scroll-driven collapse into a ring row is gone: the carousel sits well down Home with no
+  // sticky header, so cards went untappable before they were reached and the rings were off-screen.
+  const carousel = src('src/ui/attention-carousel.tsx');
+  assert.doesNotMatch(carousel, /scrollY/, 'carousel does not depend on Home scrolling');
+  assert.doesNotMatch(carousel, /RingRow|compact/);
+  assert.doesNotMatch(carousel, /pointerEvents=\{[^}]*\?\s*"none"/, 'cards are never conditionally untappable');
+  assert.doesNotMatch(src('app/index.tsx'), /<AttentionCarousel[^>]*scrollY/);
 });
 
 function files(dir) {
@@ -42,8 +41,17 @@ test('a theme change re-renders screens without remounting the stack', () => {
     }
   }
   assert.deepEqual(missing, [], 'every screen and memoized component must re-render on theme change');
-  assert.match(src('app/index.tsx'), /extraData=\{themeMode\}/);
-  assert.match(src('app/bot/screen.tsx'), /extraData=\{themeMode\}/);
+  // Module-level values that read the palette are fixed at import time and never follow the theme.
+  const frozen = [];
+  for (const f of [...files('app'), ...files('src')])
+    src(f).split('\n').forEach((line, i) => { if (/^(export )?const \w+\s*(:[^=]+)?=(?!.*=>).*\bcolors\./.test(line)) frozen.push(`${f}:${i + 1}`); });
+  assert.deepEqual(frozen, [], 'read colors inside a component or function, not at module scope');
+  // Worklets must not capture the mutable colors object (stale copy; frozen in dev builds).
+  const composer = src('src/ui/composer.tsx');
+  const disc = composer.slice(composer.indexOf('const disc = useAnimatedStyle'), composer.indexOf('const icon = useAnimatedStyle'));
+  assert.doesNotMatch(disc, /colors\./, 'send disc worklet takes palette strings, not colors');
+  assert.match(disc, /\[idle, action\]\);/, 'and re-creates when they change');
+  for (const f of ['app/index.tsx', 'app/bot/screen.tsx']) assert.match(src(f), /extraData=\{\s*themeMode\s*\}/, `${f} list re-renders its rows`);
 });
 
 const luminance = (hex) => {
@@ -58,8 +66,13 @@ test('small white labels sit on a fill with at least 4.5:1 contrast in both them
   const onCoral = [...theme.matchAll(/onCoral: "(#[0-9A-Fa-f]{6})"/g)].map((m) => m[1]);
   assert.equal(solids.length, 2, 'light and dark both define coralSolid');
   solids.forEach((s, i) => assert.ok(contrast(s, onCoral[i]) >= 4.5, `${s} on ${onCoral[i]} is ${contrast(s, onCoral[i]).toFixed(2)}:1`));
+  const warnings = [...theme.matchAll(/warning: "(#[0-9A-Fa-f]{6})"/g)].map((m) => m[1]);
+  const onWarnings = [...theme.matchAll(/onWarning: "(#[0-9A-Fa-f]{6})"/g)].map((m) => m[1]);
+  assert.equal(onWarnings.length, 2);
+  warnings.forEach((w, i) => assert.ok(contrast(w, onWarnings[i]) >= 4.5, `search highlight ${onWarnings[i]} on ${w}`));
+  assert.match(src('src/ui/markdown.tsx'), /backgroundColor: colors\.warning, color: colors\.onWarning/);
   const kit = src('src/ui/kit.tsx');
-  assert.match(kit, /backgroundColor: selected \? colors\.coralSolid/, 'selected Chip');
-  assert.match(kit, /backgroundColor: on \? colors\.coralSolid/, 'active BottomNav tab');
-  assert.match(src('app/index.tsx'), /unread`\} style=\{\{[^}]*backgroundColor: colors\.coralSolid/, 'unread count');
+  assert.match(kit, /selected \? colors\.coralSolid/, 'selected Chip');
+  assert.match(kit, /on \? colors\.coralSolid/, 'active BottomNav tab');
+  assert.match(src('app/index.tsx'), /unread`\}[^>]*colors\.coralSolid/, 'unread count');
 });

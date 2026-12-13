@@ -21,7 +21,7 @@ function marked(s: string, key: string, ctx: Ctx): ReactNode {
   let at = 0;
   for (let i = low.indexOf(q); i >= 0; i = low.indexOf(q, i + q.length)) {
     if (i > at) parts.push(s.slice(at, i));
-    parts.push(<Text key={`${key}h${i}`} style={{ backgroundColor: colors.warning, color: colors.actionForeground }}>{s.slice(i, i + q.length)}</Text>);
+    parts.push(<Text key={`${key}h${i}`} style={{ backgroundColor: colors.warning, color: colors.onWarning }}>{s.slice(i, i + q.length)}</Text>);
     at = i + q.length;
   }
   if (!parts.length) return s;

@@ -198,10 +198,13 @@ function SendButton({ mode, ready, onPress }: { mode: "send" | "steer" | "stop";
     if (first.current) { first.current = false; return; }
     if (!reduced) pop.value = withSequence(withTiming(0.6, { duration: 1 }), withTiming(1, { duration: DUR.base, easing: Easing.out(Easing.back(2)) }));
   }, [mode]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Pass the palette in as plain strings with deps: a worklet that captures the mutable `colors`
+  // object keeps its first copy (and in dev builds freezes it), so a theme change wouldn't reach it.
+  const idle = colors.controlActive, action = colors.action;
   const disc = useAnimatedStyle(() => ({
-    backgroundColor: interpolateColor(on.value, [0, 1], [colors.controlActive, colors.action]),
+    backgroundColor: interpolateColor(on.value, [0, 1], [idle, action]),
     transform: [{ scale: 1 - press.value * 0.12 }],
-  }));
+  }), [idle, action]);
   const icon = useAnimatedStyle(() => ({ transform: [{ scale: pop.value }] }));
   const fg = ready ? colors.actionForeground : colors.dim;
   const label = mode === "stop" ? "Stop" : mode === "steer" ? "Add to this reply" : "Send";

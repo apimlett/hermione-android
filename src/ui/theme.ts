@@ -23,7 +23,7 @@ const light = {
   floating: "#FBF8F0", control: "#EAE5DB", controlActive: "#DED8CB",
   border: "#C9C5BA", borderStrong: "#8E8B83", text: "#181818", textSecondary: "#3B3A37", muted: "#66645F", dim: "#66645F",
   accentText: "#C42B21", action: "#FF4438", actionForeground: "#FFFFFF", star: "#D48427",
-  danger: "#A8302F", success: "#1F7A52", warning: "#9A5A12",
+  danger: "#A8302F", success: "#1F7A52", warning: "#9A5A12", onWarning: "#FFFFFF",
   userBubble: "#EAE5DB", botBubble: "#FBF8F0", approvalSurface: "#FBF3E4", approvalDetail: "#FBF8F0", approvalIcon: "rgba(212,132,39,0.16)", scrim: "rgba(24,24,24,0.45)",
 };
 
@@ -39,7 +39,7 @@ const dark: typeof light = {
   floating: "#1D1C1A", control: "#262522", controlActive: "#302E2A",
   border: "#3A3833", borderStrong: "#5E5B54", text: "#F4F0E6", textSecondary: "#D2CEC4", muted: "#A9A59B", dim: "#A9A59B",
   accentText: "#FF6B5F", action: "#FF4438", actionForeground: "#FFFFFF", star: "#F0A04B",
-  danger: "#F07070", success: "#4CC38A", warning: "#F0A04B",
+  danger: "#F07070", success: "#4CC38A", warning: "#F0A04B", onWarning: "#181818",
   userBubble: "#262522", botBubble: "#1D1C1A", approvalSurface: "#231E16", approvalDetail: "#141413", approvalIcon: "rgba(240,160,75,0.16)", scrim: "rgba(0,0,0,0.62)",
 };
 
