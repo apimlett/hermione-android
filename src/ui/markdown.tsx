@@ -9,6 +9,7 @@ import { tapHaptic } from "./haptics";
 import { parse, type Block, type Inline } from "../md";
 import { clipLong, hideOpenTail, pieces, safeHref, tidyText, wrapsCode } from "../text-safety";
 import { colors, font, radii, type } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 type Ctx = { highlight?: string };
 
@@ -20,7 +21,7 @@ function marked(s: string, key: string, ctx: Ctx): ReactNode {
   let at = 0;
   for (let i = low.indexOf(q); i >= 0; i = low.indexOf(q, i + q.length)) {
     if (i > at) parts.push(s.slice(at, i));
-    parts.push(<Text key={`${key}h${i}`} style={{ backgroundColor: colors.warning, color: colors.actionForeground }}>{s.slice(i, i + q.length)}</Text>);
+    parts.push(<Text key={`${key}h${i}`} style={{ backgroundColor: colors.warning, color: colors.onWarning }}>{s.slice(i, i + q.length)}</Text>);
     at = i + q.length;
   }
   if (!parts.length) return s;
@@ -122,6 +123,7 @@ function render(b: Block, key: string, ctx: Ctx): ReactNode {
  *  so a long reply never becomes one giant native view. Without it the pieces just stack. */
 export type PieceWrap = (children: ReactNode, i: number, n: number) => ReactNode;
 export const Markdown = memo(function Markdown({ text, highlight, streaming, wrap }: { text: string; highlight?: string; streaming?: boolean; wrap?: PieceWrap }) {
+  useThemeMode();
   const [all, setAll] = useState(false);
   const tidy = useMemo(() => (streaming ? hideOpenTail(tidyText(text)) : tidyText(text)), [text, streaming]);
   const shown = useMemo(() => (all || highlight ? { text: tidy, clipped: false } : clipLong(tidy)), [tidy, all, highlight]);

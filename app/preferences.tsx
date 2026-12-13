@@ -12,6 +12,7 @@ import { setPrefs, usePrefs } from "../src/prefs";
 import { canUseAppLock } from "../src/ui/app-lock";
 import { Avatar, Chip, Row, Screen, Section, Toggle } from "../src/ui/kit";
 import { colors, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const QUIET: { label: string; v: [number | null, number | null] }[] = [
   { label: "Off", v: [null, null] }, { label: "10 PM–7 AM", v: [22, 7] }, { label: "11 PM–8 AM", v: [23, 8] }, { label: "9 PM–7 AM", v: [21, 7] },
@@ -19,6 +20,7 @@ const QUIET: { label: string; v: [number | null, number | null] }[] = [
 const RATES = [0.8, 1, 1.2, 1.5];
 
 export default function Preferences() {
+  useThemeMode();
   const { config, demo, bots, primaryId, setPrimary, backend } = useApp();
   const p = usePrefs((x) => x);
   const [lockNote, setLockNote] = useState<string | null>(null);
@@ -39,7 +41,7 @@ export default function Preferences() {
       <Section title="Chat">
         <Row title="Message times" detail="Small time under each burst of messages" right={<Toggle value={p.showTimestamps} onChange={(v) => setPrefs({ showTimestamps: v })} />} />
         <Row title="Live status lines" detail={'"Searching the web…" while a bot works'} right={<Toggle value={p.showStatus} onChange={(v) => setPrefs({ showStatus: v })} />} last />
-        <View style={{ padding: 12, gap: 8 }}>
+        <View style={{ paddingVertical: 12, gap: 8 }}>
           <Text style={type.label}>Read-aloud speed</Text>
           <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
             {RATES.map((r) => <Chip key={r} label={`${r}×`} selected={p.readAloudRate === r} onPress={() => setPrefs({ readAloudRate: r })} />)}
@@ -55,7 +57,7 @@ export default function Preferences() {
         <Row title="Approvals" right={<Toggle value={p.notifyApprovals} onChange={(v) => setPrefs({ notifyApprovals: v })} />} />
         <Row title="Errors" right={<Toggle value={p.notifyErrors} onChange={(v) => setPrefs({ notifyErrors: v })} />} />
         <Row title="Hide message text" detail="Notifications say 'New reply' only" right={<Toggle value={p.hidePreviews} onChange={(v) => setPrefs({ hidePreviews: v })} />} last />
-        <View style={{ padding: 12, gap: 8 }}>
+        <View style={{ paddingVertical: 12, gap: 8 }}>
           <Text style={type.label}>Quiet hours</Text>
           <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap" }}>
             {QUIET.map((q) => <Chip key={q.label} label={q.label} selected={p.quietStart === q.v[0] && p.quietEnd === q.v[1]} onPress={() => setPrefs({ quietStart: q.v[0], quietEnd: q.v[1] })} />)}

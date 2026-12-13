@@ -22,13 +22,14 @@ import { SetupChat } from "../../src/ui/setup-chat";
 import { colors, radii, type } from "../../src/ui/theme";
 import { useLoad } from "../../src/use-load";
 import { ChatSkeleton, DayDivider, EmptyChat, Header, JumpButton, RowBoundary, TurnRow } from "./bits";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const AWAY = 320;
 function SearchBar({ query, setQuery, position, onNext, onPrev, onClose }: { query: string; setQuery: (q: string) => void; position: [number, number]; onNext: () => void; onPrev: () => void; onClose: () => void }) {
-  const circle = { width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: colors.control } as const;
+  const circle = { width: 40, height: 40, borderRadius: radii.inset, alignItems: "center", justifyContent: "center", backgroundColor: colors.surfaceAlt } as const;
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingBottom: 8 }}>
-      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, height: 40, paddingHorizontal: 12, borderRadius: 20, backgroundColor: colors.floating, borderWidth: 1, borderColor: colors.border }}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 14, paddingTop: 4, paddingBottom: 8, backgroundColor: colors.canvas, borderBottomWidth: 1, borderBottomColor: colors.rule }}>
+      <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, height: 44, paddingHorizontal: 12, borderRadius: radii.inset, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.rule }}>
         <Search size={16} color={colors.muted} />
         <TextInput value={query} onChangeText={setQuery} placeholder="Search this chat" placeholderTextColor={colors.muted} accessibilityLabel="Search this chat" style={{ flex: 1, color: colors.text, fontSize: 15, paddingVertical: 0 }} />
         {query ? <Text style={[type.label, { color: colors.muted }]}>{position[0]}/{position[1]}</Text> : null}
@@ -39,6 +40,7 @@ function SearchBar({ query, setQuery, position, onNext, onPrev, onClose }: { que
   );
 }
 export default function BotChatScreen() {
+  const themeMode = useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const app = useApp();
@@ -192,7 +194,7 @@ export default function BotChatScreen() {
           </View>
         ) : (
           <View style={{ flex: 1 }}>
-            <FlatList ref={list} data={rows} keyExtractor={(r) => r.key} renderItem={render} inverted maintainVisibleContentPosition={follow.current!.anchor()} onScroll={onScroll} scrollEventThrottle={64} keyboardShouldPersistTaps="handled" removeClippedSubviews={false} contentContainerStyle={{ paddingHorizontal: 14, paddingTop: bottomInset + 12, paddingBottom: topInset + 12, gap: 18 }} />
+            <FlatList ref={list} data={rows} keyExtractor={(r) => r.key} renderItem={render} extraData={themeMode} inverted maintainVisibleContentPosition={follow.current!.anchor()} onScroll={onScroll} scrollEventThrottle={64} keyboardShouldPersistTaps="handled" removeClippedSubviews={false} contentContainerStyle={{ paddingHorizontal: 14, paddingTop: bottomInset + 12, paddingBottom: topInset + 12, gap: 18 }} />
             {away ? <JumpButton unseen={unseen} onPress={jump} bottom={bottomInset + 12} /> : null}
           </View>
         )}

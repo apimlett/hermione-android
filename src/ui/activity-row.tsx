@@ -2,7 +2,9 @@
 import { memo } from "react";
 import { Text } from "react-native";
 import { colors, type } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 export const ActivityRow = memo(function ActivityRow({ text }: { text: string }) {
+  useThemeMode();
   return <Text numberOfLines={1} accessibilityLiveRegion="polite" style={[type.body, { color: colors.muted }]}>{text.trim() || "Working…"}</Text>;
 });

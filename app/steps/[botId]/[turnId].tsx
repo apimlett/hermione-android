@@ -8,11 +8,14 @@ import { toolPhrase } from "../../../src/ui/activity";
 import { useStepsPage } from "../../../src/ui/steps-page";
 import { Empty, Screen } from "../../../src/ui/kit";
 import { colors, font, radii, type } from "../../../src/ui/theme";
+import { useThemeMode } from "../../../src/ui/theme-mode";
 
 const WORD = { running: "running", completed: "done", failed: "failed" } as const;
-const DOT = { running: colors.accentText, completed: colors.success, failed: colors.danger } as const;
+// A function, not a module-level map: the palette changes with the theme.
+const dot = (status: "running" | "completed" | "failed") => ({ running: colors.accentText, completed: colors.success, failed: colors.danger })[status];
 
 export default function StepsScreen() {
+  useThemeMode();
   const { botId, turnId } = useLocalSearchParams<{ botId: string; turnId: string }>();
   const id = String(turnId ?? "");
   const live = useChat(String(botId ?? "")).turns.find((t) => t.id === id && t.role === "assistant");
@@ -36,9 +39,9 @@ function StepCard({ step }: { step: Step }) {
       accessibilityLabel={`${toolPhrase(step.tool)}, ${WORD[step.status]}`} accessibilityHint={full ? "Show less" : "Show the full input and output"}
       style={({ pressed }) => ({ gap: 8, padding: 14, borderRadius: radii.card, backgroundColor: pressed ? colors.control : colors.surface, borderWidth: 1, borderColor: colors.border })}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: DOT[step.status] }} />
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dot(step.status) }} />
         <Text style={[type.body, { flex: 1, fontFamily: font.medium }]}>{toolPhrase(step.tool)}</Text>
-        <Text style={[type.caption, { color: DOT[step.status] }]}>{WORD[step.status]}</Text>
+        <Text style={[type.caption, { color: dot(step.status) }]}>{WORD[step.status]}</Text>
       </View>
       <Text style={[type.caption, { fontFamily: font.mono, color: colors.dim }]}>{step.tool}</Text>
       {step.preview ? <Text selectable={full} numberOfLines={full ? undefined : 4} style={[type.bodySm, { fontFamily: font.mono, color: colors.muted, lineHeight: 20 }]}>{step.preview}</Text> : null}

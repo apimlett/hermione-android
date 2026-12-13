@@ -9,6 +9,7 @@ import { faceLayerGeometry, faceMotion, type FaceMood, POSE, rhythm } from "./fa
 import { personality } from "./face-personality";
 import { useLiveSurface, useReduceMotion } from "./live-surface";
 import { DUR, SPRINGS } from "./motion-tokens";
+import { useThemeMode } from "./theme-mode";
 
 export type { FaceMood };
 export { personality };
@@ -17,6 +18,7 @@ export { useReduceMotion as useReducedMotion };
 let gradSeq = 0;
 /** Single face plane, also used by the appearance picker. */
 export const ShapeTile = memo(function ShapeTile({ shape = "rounded", color, color2, size }: { shape?: ShapeId; color: string; color2?: string; size: number }) {
+  useThemeMode();
   const gid = useMemo(() => `g${++gradSeq}`, []);
   const d = useMemo(() => shapePath(shape), [shape]);
   return <Svg width={size} height={size} viewBox="0 0 100 100" style={{ position: "absolute", left: 0, top: 0 }}>
@@ -49,6 +51,7 @@ function darken(hex: string) {
 export const BotFace = memo(function BotFace({ seed, color, color2, shape = "rounded", eyes = "auto", emoji, size = 40, mood = "idle", animate = true, badge = true, poke = 0 }: {
   seed: string; color: string; color2?: string; shape?: ShapeId; eyes?: EyeStyle; emoji?: string; size?: number; mood?: FaceMood; animate?: boolean; badge?: boolean; poke?: number;
 }) {
+  useThemeMode();
   const p = useMemo(() => personality(seed, eyes), [seed, eyes]);
   const backId = useMemo(() => `b${++gradSeq}`, []);
   const phase = useRef(Math.random()).current;

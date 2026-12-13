@@ -122,7 +122,7 @@ function settings(cfg, os = 'android') {
     '../src/hermes': { HermesClient: class { async capabilities() { calls.push('api-request'); } } },
     '../src/app-state': { useApp: () => ({ config: cfg, save: async () => calls.push('save'), demo: false, setDemo: async () => {} }) },
     '../src/ui/logo': { Logo: 'Logo' },
-    '../src/ui/theme': { colors: {}, font: {}, radii: {}, type: {} },
+    '../src/ui/theme': { colors: {}, font: {}, radii: {}, type: {} }, '../src/ui/theme-mode': { useThemeMode: () => 'light' },
   }).default;
   const tree = component();
   const nodes = [];

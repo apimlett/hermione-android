@@ -8,6 +8,7 @@ import { FACE_MOODS, type FaceMood } from "../src/ui/face-state";
 import { tapHaptic } from "../src/ui/haptics";
 import { Screen, Section } from "../src/ui/kit";
 import { colors, type } from "../src/ui/theme";
+import { useThemeMode } from "../src/ui/theme-mode";
 
 const COLS: { c: string; c2?: string; mood: FaceMood; label: string }[] = [
   { c: PALETTE[0].a, mood: "idle", label: "Midnight" },
@@ -21,7 +22,7 @@ function Expression({ mood, i }: { mood: FaceMood; i: number }) {
   const [poke, setPoke] = useState(0);
   return (
     <Pressable onPress={() => { tapHaptic(); setPoke((n) => n + 1); }} accessibilityRole="button" accessibilityLabel={`${mood} face`}
-      style={({ pressed }) => ({ width: "25%", alignItems: "center", gap: 8, paddingVertical: 12, borderRadius: 14, backgroundColor: pressed ? colors.control : "transparent" })}>
+      style={({ pressed }) => ({ width: "25%", alignItems: "center", gap: 8, paddingVertical: 12, borderRadius: 4, backgroundColor: pressed ? colors.surfaceAlt : "transparent" })}>
       <BotFace seed={`expr-${i}`} color={GRADIENTS[2].a} color2={GRADIENTS[2].b} shape="squircle" mood={mood} size={56} badge={false} poke={poke} />
       <Text style={[type.label, { textTransform: "capitalize" }]}>{mood}</Text>
     </Pressable>
@@ -29,6 +30,7 @@ function Expression({ mood, i }: { mood: FaceMood; i: number }) {
 }
 
 export default function Faces() {
+  useThemeMode();
   return (
     <Screen title="Faces & colours" subtitle="Tap a face to say hi">
       <Section title="Expressions" footer="Faces only change with what a bot is really doing: listening while you type, thinking and working during a run, waiting for your OK, a short hop when a reply lands, and a concerned look when something failed.">

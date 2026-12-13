@@ -66,7 +66,7 @@ node scripts/verify-preview.mjs              # Playwright, 412×915; writes dist
 | Upstream | https://github.com/suryavamsi6/hermes-app (MIT; `LICENSE` retained) |
 | Remote name | `upstream` |
 | Base | `7d60fa80b306c0080b98de0b3051415fb4d2445e` ("Merge pull request #13", upstream app 0.11.18) |
-| Hermione version | `0.1.2`, Android versionCode 3 |
+| Hermione version | `0.1.3`, Android versionCode 4 |
 
 Alternatives inspected and rejected are listed in [../POC_README.md](../POC_README.md).
 

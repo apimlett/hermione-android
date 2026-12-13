@@ -11,10 +11,12 @@ import { useLoad } from "../../src/use-load";
 import { Button, Chip, ComingSoon, Empty, ErrorText, Row, Screen, Section, Toggle } from "../../src/ui/kit";
 import { colors, font, radii, type } from "../../src/ui/theme";
 import { SkeletonRows } from "../../src/ui/motion";
+import { useThemeMode } from "../../src/ui/theme-mode";
 
 const KIND_LABEL: Record<Plugin["kind"], string> = { tools: "🧰 Tools", browser: "🌐 Browser", "context-engine": "🧩 Context engine", "memory-provider": "🧠 Memory", "model-provider": "🤖 Models", platform: "💬 Platform" };
 
 export default function PluginsScreen() {
+  useThemeMode();
   const { botId } = useLocalSearchParams<{ botId: string }>();
   const bot = useBot(botId);
   const { backend } = useApp();

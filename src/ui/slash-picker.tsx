@@ -5,8 +5,10 @@ import { memo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import type { SlashCommand } from "../slash";
 import { colors, font, radii, type } from "./theme";
+import { useThemeMode } from "./theme-mode";
 
 export const SlashPicker = memo(function SlashPicker({ items, onPick }: { items: SlashCommand[]; onPick: (c: SlashCommand) => void }) {
+  useThemeMode();
   if (!items.length) return null;
   return (
     <View accessibilityRole="menu" accessibilityLabel="Commands"
