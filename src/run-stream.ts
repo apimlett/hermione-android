@@ -88,34 +88,43 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
     if (a.type === "done") ended = true;
     // Remember every prompt shown, however it arrived (stream or snapshot), so a later snapshot that
     // no longer lists it settles it even when its *.settled event was lost with the stream.
-    if (a.type === "approval") promptsShown.set(a.approval.requestId, a.approval.generation);
+    // Each prompt keeps the sequence number of when it was first shown, so a snapshot requested
+    // before it appeared can't settle it (see restoreControls).
+    if (a.type === "approval" && !promptsShown.has(a.approval.requestId))
+      promptsShown.set(a.approval.requestId, { generation: a.approval.generation, seq: ++promptSeq });
     if (a.type === "settled") promptsShown.delete(a.requestId);
     o.onAction(a);
   };
   let currentRun: string | undefined;
   let nudging = false;
   let controlsShown = "";
-  let promptsShown = new Map<string, number>();
+  let promptsShown = new Map<string, { generation: number; seq: number }>();
+  let promptSeq = 0;
   function unknown(st: any): boolean {
     if (st?.status !== "unknown") return false;
     emit({ type: "done", status: "unknown", code: "unknown_execution", error: "Recovery required: Hermes lost track of this execution. It may have performed work. Resolve the unknown run on Hermes before sending more work; do not retry it blindly." });
     outer.abort(); wake?.();
     return true;
   }
-  function restoreControls(runId: string, st: any) {
+  /** `since`: promptSeq when this snapshot was requested. */
+  function restoreControls(runId: string, st: any, since: number) {
     const controls = Array.isArray(st.pending_controls) ? st.pending_controls
       : st.approval && typeof st.approval === "object" ? [{ kind: "approval", ...st.approval }] : [];
+    // A prompt that was pending and is no longer listed was answered (possibly on another surface):
+    // drop it from the phone too, in case its *.settled event was missed while reconnecting. Runs
+    // before the unchanged-snapshot check: an identical empty snapshot still settles a prompt that
+    // arrived over the stream in between. Only prompts shown before this snapshot was requested
+    // qualify, so a slow snapshot can't clear a prompt that arrived while it was in flight.
+    const listed = new Set<string>();
+    for (const control of controls) {
+      const id = control?.request_id ?? control?.prompt_id ?? control?.id;
+      if (typeof id === "string") listed.add(id);
+    }
+    for (const [id, p] of [...promptsShown])
+      if (!listed.has(id) && p.seq <= since) emit({ type: "settled", requestId: id, generation: p.generation });
     const raw = JSON.stringify(controls);
     if (raw === controlsShown) return;
     controlsShown = raw;
-    // A prompt that was pending and is no longer listed was answered (possibly on another surface):
-    // drop it from the phone too, in case its *.settled event was missed while reconnecting.
-    const now = new Map<string, number>();
-    for (const control of controls) {
-      const id = control?.request_id ?? control?.prompt_id ?? control?.id;
-      if (typeof id === "string") now.set(id, Number(control?.execution_generation ?? 0));
-    }
-    for (const [id, generation] of [...promptsShown]) if (!now.has(id)) emit({ type: "settled", requestId: id, generation });
     for (const control of controls) {
       if (control?.kind === "approval" || control?.kind === "clarify")
         toAction(`${control.kind}.request`, JSON.stringify({ run_id: runId, ...control })).forEach(emit);
@@ -249,6 +258,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
 
     while (!outer.signal.aborted) {
       try {
+        const since = promptSeq;
         const res = await t.fetch(t.url(`/v1/runs/${encodeURIComponent(runId)}`), { signal: outer.signal, headers: t.headers() });
         const text = await res.text();
         if (res.status === 404) {
@@ -262,7 +272,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
         const st = JSON.parse(text);
         const status = String(st?.status ?? "");
         if (unknown(st)) return;
-        restoreControls(runId, st);
+        restoreControls(runId, st, since);
         if (TERMINAL.has(status)) {
           if (status === "completed") {
             if (typeof st.output === "string" && st.output) emit({ type: "final", text: st.output });
@@ -295,6 +305,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
     outer.signal.addEventListener("abort", onOuter);
     const timer = setTimeout(() => ctl.abort(), 8000);
     try {
+      const since = promptSeq;
       const res = await t.fetch(t.url(`/v1/runs/${encodeURIComponent(runId)}`), { signal: ctl.signal, headers: t.headers() });
       if (!res.ok) return;
       const st = JSON.parse(await res.text());
@@ -302,7 +313,7 @@ export function followRun(t: RunTarget, o: RunOptions): RunHandle {
       setReconnecting(false);
       const status = String(st?.status ?? "");
       if (unknown(st)) return;
-      restoreControls(runId, st);
+      restoreControls(runId, st, since);
       if (status === "completed" && typeof st.output === "string" && st.output) {
         emit({ type: "final", text: st.output }); emit({ type: "done", status: "completed" }); outer.abort(); wake?.();
       } else if (status === "cancelled") { emit({ type: "done", status: "cancelled" }); outer.abort(); wake?.(); }

@@ -135,7 +135,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (ended) return;
         if (a.type === "approval" && a.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, aid, a.approval);
         // Answered here or on another surface: a leftover "needs your OK" notification would only fail when tapped.
-        if (a.type === "settled") dismissApproval?.(bot, aid);
+        if (a.type === "settled") dismissApproval?.(bot, a.requestId);
         if (a.type === "delta") acc += a.text;
         if (a.type === "final" && a.text) acc = a.text;
         if (a.type === "done") {
@@ -221,7 +221,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       await client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
     }
-    dismissApproval?.(bot, turnId);
+    dismissApproval?.(bot, submitted.requestId);
     patchTurn(bot.id, turnId, (x) => x.approval && x.approval.runId === submitted.runId
       && x.approval.requestId === submitted.requestId
       && x.approval.generation === submitted.generation

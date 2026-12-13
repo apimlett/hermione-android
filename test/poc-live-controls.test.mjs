@@ -105,3 +105,42 @@ test('a prompt learned from the stream is settled when a later polled snapshot n
     assert.deepEqual(actions.filter(a => a.type === 'settled'), [{ type: 'settled', requestId: 'prompt-7', generation: 7 }]);
   } finally { handle(); }
 });
+// A live stream we can feed, and a status endpoint whose answers we control.
+function liveObserver() {
+  const actions = [], enc = new TextEncoder();
+  let ctl, statusReplies = [];
+  const handle = followRun({ url: p => p, headers: x => x ?? {}, fetch: async (url, init) => {
+    if (init.method === 'POST') return json({ run_id: 'r1' });
+    if (url.endsWith('/events')) return new Response(new ReadableStream({ start(c) { ctl = c; } }));
+    const next = statusReplies.shift();
+    return next ? next() : json({ status: 'running', pending_controls: [] });
+  } }, { sessionId: 's1', input: 'hi', key: 'key1', backoff: [1], pollMs: 5, stallMs: 10000,
+    onAction: a => actions.push(a), onNoRunsApi() { assert.fail('must not replay via legacy'); } });
+  const send = (event, data) => ctl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify({ run_id: 'r1', ...data })}\n\n`));
+  return { actions, handle, send, replyNext: f => statusReplies.push(f) };
+}
+test('an identical empty snapshot still settles a prompt that arrived over the stream in between', async () => {
+  const o = liveObserver();
+  try {
+    await pause();
+    o.handle.nudge(); await pause();              // first snapshot: nothing pending (stored as "[]")
+    o.send('approval.request', approval); await pause();
+    assert.ok(o.actions.some(a => a.type === 'approval'));
+    o.handle.nudge(); await pause();              // answered elsewhere; its settled event was lost
+    assert.deepEqual(o.actions.filter(a => a.type === 'settled'), [{ type: 'settled', requestId: 'prompt-7', generation: 7 }]);
+  } finally { o.handle(); }
+});
+test('a slow snapshot requested before a prompt arrived does not clear that prompt', async () => {
+  const o = liveObserver();
+  try {
+    await pause();
+    let release;
+    o.replyNext(() => new Promise(r => { release = () => r(json({ status: 'running', pending_controls: [] })); }));
+    o.handle.nudge(); await pause();              // snapshot request is now in flight
+    o.send('approval.request', approval); await pause();
+    release(); await pause();                     // the stale snapshot lands after the prompt
+    assert.equal(o.actions.some(a => a.type === 'settled'), false);
+    o.handle.nudge(); await pause();              // a fresh snapshot that also lacks it does settle it
+    assert.equal(o.actions.filter(a => a.type === 'settled').length, 1);
+  } finally { o.handle(); }
+});

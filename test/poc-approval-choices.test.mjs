@@ -169,8 +169,8 @@ test('the approval notification is dismissed when the prompt settles or is answe
   await s.ctx.send(bot, 'hi');
   const turnId = s.chats().b.turns.at(-1).id;
   s.emit({ type: 'settled', requestId: 'p0', generation: 0 });
-  assert.deepEqual(dismissed, [['b', turnId]]);
+  assert.deepEqual(dismissed, [['b', 'p0']]);
   s.emit({ type: 'approval', approval: { runId: 'r1', requestId: 'p1', generation: 0, title: 'x', choices: ['once', 'deny'] } });
   await s.ctx.approve(bot, turnId, 'once');
-  assert.deepEqual(dismissed, [['b', turnId], ['b', turnId]]);
+  assert.deepEqual(dismissed, [['b', 'p0'], ['b', 'p1']]);
 });
