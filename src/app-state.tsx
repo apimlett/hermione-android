@@ -98,7 +98,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           raw = await backend.chat(bot).messages(sessionId);
         }
         if (loadGeneration.current[bot.id] !== generation) return;
-        const { history, turns } = loadTurns(raw);
+        const { history, turns } = loadTurns(raw, [], bot.id);
         // Turns the phone added before history arrived win; mirrored ones merge with it.
         const ownTurns = (c: BotChat) => c.turns.some((t) => !(t.role === "assistant" && t.mirrored) && !(t.role === "user" && t.mirrorOf));
         patchChat(bot.id, (c) => ({ ...c, sessionId, turns: ownTurns(c) ? c.turns : mergeHistory(turns, c.turns), loaded: true, error: undefined }));
@@ -128,9 +128,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (active.current !== bot.id) setUnread((u) => ({ ...u, [bot.id]: (u[bot.id] ?? 0) + 1 }));
       if (a.status === "queued") void awaitQueuedReply(bot, aid);
       // The mirror asked for a history reload while this turn ran: do it now.
-      if (resyncAfterTurn.current[bot.id]) { delete resyncAfterTurn.current[bot.id]; setTimeout(() => void resyncChat(bot), 0); }
+      runPendingResync();
     };
-    const fail = (e: any) => { patchTurn(bot.id, aid, (t) => reduce(t, { type: "done", status: "failed", error: String(e?.message ?? e) })); patchChat(bot.id, (c) => ({ ...c, busy: false })); };
+    const runPendingResync = () => { if (resyncAfterTurn.current[bot.id]) { delete resyncAfterTurn.current[bot.id]; setTimeout(() => void resyncChat(bot), 0); } };
+    const fail = (e: any) => { patchTurn(bot.id, aid, (t) => reduce(t, { type: "done", status: "failed", error: String(e?.message ?? e) })); patchChat(bot.id, (c) => ({ ...c, busy: false })); runPendingResync(); };
     const attempt = async (retried: boolean) => {
       const sid = (!retried && chats()[bot.id]?.sessionId) || (await backend.botChatSession(bot));
       patchChat(bot.id, (c) => ({ ...c, sessionId: sid }));
@@ -188,7 +189,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       const c = chats()[bot.id];
       const sid = c?.sessionId ?? (await backend.botChatSession(bot));
-      const { history, turns } = loadTurns(await backend.chat(bot).messages(sid), c?.turns ?? []);
+      const { history, turns } = loadTurns(await backend.chat(bot).messages(sid), c?.turns ?? [], bot.id);
       patchChat(bot.id, (x) => (x.busy ? x : { ...x, turns: mergeHistory(turns, x.turns) }));
       const last = history[history.length - 1];
       if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }

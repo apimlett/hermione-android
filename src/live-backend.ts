@@ -270,7 +270,8 @@ export class LiveBackend implements Backend {
   }
   async createTopic(b: Bot, title: string) { await this.client(b).createSession(title); }
   async updateSession(b: Bot, id: string, patch: { title?: string; archived?: boolean }) {
-    if ((await this.sharedChat(b).catch(() => null)) === id)
+    // The root and, after a compaction, the current segment (which is what Topics & sessions lists).
+    if ((await this.sharedChat(b).catch(() => null)) === id || (await this.bridge?.botChat(b.profile).catch(() => null))?.session_id === id)
       throw new Error("This is the canonical Bot Chat; its title is its identity in Hermes, so it isn't renamed or archived from the phone.");
     await this.client(b).call(`/api/sessions/${encodeURIComponent(id)}`, "PATCH", patch);
   }

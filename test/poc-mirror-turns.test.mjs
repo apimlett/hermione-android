@@ -93,3 +93,11 @@ test('history rows keep their transcript id, so a reload maps each message to th
   assert.deepEqual(a.map(t => t.id), ['h41', 'h42']);
   assert.deepEqual(a.map(t => t.id), b.map(t => t.id));
 });
+
+test('history turn ids are scoped to their chat, so the same row id in two profiles never collides', async () => {
+  const { loadTurns } = await import('../node_modules/.cache/poc-shared-chat/history-turns.mjs');
+  const raw = { messages: [{ id: 41, role: 'user', content: 'hi', timestamp: 1 }] };
+  const a = loadTurns(raw, [], 'bot-a').turns[0].id, b = loadTurns(raw, [], 'bot-b').turns[0].id;
+  assert.notEqual(a, b);
+  assert.equal(a, loadTurns(raw, [], 'bot-a').turns[0].id, 'still stable across reloads');
+});

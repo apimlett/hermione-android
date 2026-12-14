@@ -85,7 +85,7 @@ export async function syncChatState({ backend, bot, chats, patchChat, setPreview
   try {
     const sid = c.sessionId ?? (await backend.botChatSession(bot));
     const raw = await backend.chat(bot).messages(sid);
-    const { history, turns } = loadTurns(raw, turnsAtStart);
+    const { history, turns } = loadTurns(raw, turnsAtStart, bot.id);
     const now = chats()[bot.id];
     if (!historyRefreshCanApply(turnsAtStart, now?.turns, !!now?.busy)) return;
     const shown = (now?.turns ?? []).filter((t) => !t.local && (t.role === "user" || t.status === "completed"));

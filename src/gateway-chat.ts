@@ -390,7 +390,8 @@ export class GatewayChatClient implements ChatClient {
         epoch = snap.replay_epoch; lastSeq = Number(snap.last_sequence ?? 0);
         release();
         // A retry after the socket dropped before the receipt: Hermes may already have admitted it.
-        const resubmit = submitted;
+        // A user Retry of a connection_lost turn is a new stream with the same key: also a resubmit.
+        const resubmit = submitted || GatewayChatClient.ownInputs.has(submissionId);
         submitted = true;
         GatewayChatClient.markOwnInput(submissionId); // before sending: its pending row may arrive first
         const r = await sock.request<any>("prompt.submit", { session_id: turn.sessionId, text: input as string, submission_id: submissionId });

@@ -91,6 +91,13 @@ test('the shared chat is never forked or renamed from the phone', async () => {
   await assert.rejects(be.updateSession(bot, BOT_ID, { title: 'Renamed' }), /canonical Bot Chat/);
 });
 
+test('after a compaction the Bot Chat\'s current segment is refused too (Topics & sessions lists the segment)', async () => {
+  const be = backend();
+  await be.botChatSession(bot);
+  await assert.rejects(be.updateSession(bot, `${BOT_ID}-segment-3`, { archived: true }), /canonical Bot Chat/);
+  assert.ok(!calls.some(c => c.startsWith('PATCH')), 'no PATCH reached the server');
+});
+
 test('the cached Bot Chat id is its stable root; one the relay refuses is dropped and looked up again', async () => {
   const REPLACED = 'local-botchat-replaced';
   const resumes = [];

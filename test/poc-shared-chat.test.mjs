@@ -274,6 +274,30 @@ test('a submit whose receipt was lost is retried with the same key and shows the
   assert.equal(approval.approval.runId, 'adm-k11');
 });
 
+test('a Retry of a connection_lost turn (a new stream, same key) shows the approval the admission is waiting on', async () => {
+  const down = { factory: () => { const s = { readyState: 0, send() {}, close() {} }; queueMicrotask(() => s.onclose?.({ code: 1006 })); return s; } };
+  let admitted = false;
+  const first = [];
+  const gw0 = fakeGateway((method, params, conn) => {
+    if (method === 'session.resume') return snapshot();
+    if (method === 'prompt.submit') { admitted = true; conn.socket.drop(); return receipt(params.submission_id); }
+    return {};
+  });
+  client({ factory: (...a) => (admitted ? down.factory() : gw0.factory(...a)) }).streamTurn(BOT, 'deploy', a => first.push(a), { key: 'k12' });
+  await pause(80);
+  assert.equal(first.at(-1)?.code, 'connection_lost');
+  const gw = fakeGateway((method, params) => {
+    if (method === 'session.resume') return snapshot({ running: true, last_sequence: 7,
+      prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] });
+    if (method === 'prompt.submit') return receipt(params.submission_id); // de-duplicated: the existing admission
+    return {};
+  });
+  const actions = [];
+  client(gw).streamTurn(BOT, 'deploy', a => actions.push(a), { key: 'k12' });
+  await pause(60);
+  assert.equal(actions.find(a => a.type === 'approval')?.approval.requestId, 'p-9');
+});
+
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {
   for (const [outcome, status, expect] of [['completed', 'terminal', 'completed'], [null, 'unknown', 'unknown']]) {
     const gw = fakeGateway((method, params, conn) => {
