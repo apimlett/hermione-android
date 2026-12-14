@@ -426,6 +426,33 @@ test('a turn given up as connection_lost that Hermes finished unseen ends from i
   assert.ok(!d.turns().some(t => t.status === 'failed'));
 });
 
+test('an outcome the connection gave up asking about (Hermes restarting) fails only that turn, provisionally; its receipt settles it later', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'first');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-1', status: 'started', execution_generation: 5 } });
+  mine(c, 'a2', 'k2', 'second');
+  c.on({ type: 'admitted', turnId: 'a2', receipt: { admission_id: 'adm-2', status: 'queued' } });
+  c.on({ type: 'lost', admissionId: 'adm-1', error: 'Hermes is restarting (runtime_draining) and hasn\'t said how this turn ended yet.' });
+  assert.deepEqual([c.find('a1').status, c.find('a1').errorCode], ['failed', 'connection_lost'], 'Retry reuses its key');
+  assert.equal(c.find('a2').status, 'streaming', 'another turn is not touched');
+  assert.ok(!c.state.sync.ended.includes('adm-1'), 'provisional: Hermes did not end it');
+  assert.deepEqual(ownUnsettled(c.state).sort(), ['adm-1', 'adm-2'], 'its outcome is still asked');
+  c.on({ type: 'receipt', admissionId: 'adm-1', receipt: { status: 'terminal', outcome: 'completed', result: { final_response: 'done' } } });
+  assert.deepEqual([c.find('a1').status, c.find('a1').text, c.find('a1').errorCode], ['completed', 'done', undefined]);
+});
+
+test('a turn whose admission is read after its connection dropped shows reconnecting until the connection is live again', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.attach({}, { fresh: true });
+  c.on({ type: 'status', status: 'live' });
+  c.on({ type: 'status', status: 'reconnecting' });
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  assert.equal(c.find('a1').reconnecting, true, 'the answer came in just before the drop');
+  c.on({ type: 'status', status: 'live' });
+  assert.equal(c.find('a1').reconnecting, false);
+});
+
 test('a turn its receipt ends with no stored result (nothing to show) reads its reply from history', () => {
   const c = chat([...history]);
   mine(c, 'a1', 'k1', 'task');

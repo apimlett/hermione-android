@@ -47,8 +47,9 @@ export type SyncEvent =
   | { type: "admitted"; turnId: string; receipt: any }
   | { type: "submitFailed"; turnId: string; code: string; error: string }
   | { type: "receipt"; admissionId: string; receipt: any }
-  /** The connection's retry budget ran out with the phone's own turns in flight. */
-  | { type: "lost"; error: string }
+  /** The connection's retry budget ran out with the phone's own turns in flight. With `admissionId`: Hermes
+   *  still hasn't said how that one turn ended (restarting), so only it is given up on, for now. */
+  | { type: "lost"; error: string; admissionId?: string }
   /** The Bot Chat is refused for good (even after looking it up again). */
   | { type: "refused"; reason: string; message: string }
   | { type: "history"; turns: Turn[] };
@@ -367,6 +368,8 @@ class Draft {
     const t = this.turns.find((x): x is AssistantTurn => isA(x) && x.id === turnId);
     if (!adm || !t || t.status !== "streaming") return;
     if (t.runId !== adm) this.link(turnId, adm);
+    // Its answer was read after the connection dropped: it waits for the re-attach like the phone's other turns.
+    if (this.sync.conn === "reconnecting") this.turns = applyStream(this.turns, turnId, [{ type: "reconnecting" }], this.freshId, this.at);
     // A retried key lands on the admission Hermes already holds: it runs again from here on.
     this.sync.ended = this.sync.ended.filter((x) => x !== adm);
     if (typeof receipt.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
@@ -428,9 +431,9 @@ class Draft {
     return this.turns.filter((t): t is AssistantTurn => isA(t) && !t.mirrored && !t.local && t.status === "streaming" && (keyed.has(t.id) || !!t.runId))
       .filter((t, _, all) => !t.runId || all.find((x) => x.runId === t.runId) === t);
   }
-  lost(error: string) {
+  lost(error: string, adm?: string) {
     // Provisional: Hermes may still run these. Any sign that it does (a frame, an attach, a receipt) revives them.
-    for (const t of this.ownLive()) this.failOwn(t.id, "failed", "connection_lost", error, false);
+    for (const t of this.ownLive()) if (adm === undefined || t.runId === adm) this.failOwn(t.id, "failed", "connection_lost", error, false);
   }
   refused(reason: string, message: string) {
     this.sync.conn = "refused";
@@ -453,7 +456,7 @@ export function reduceChat(chat: ChatState, ev: SyncEvent, freshId: () => string
     // connection_lost: the connection gave up on it alone (Hermes kept restarting), so it stays provisional.
     case "submitFailed": d.failOwn(ev.turnId, "failed", ev.code, ev.error, ev.code !== "connection_lost"); break;
     case "receipt": d.receipt(ev.admissionId, ev.receipt); break;
-    case "lost": d.lost(ev.error); break;
+    case "lost": d.lost(ev.error, ev.admissionId); break;
     case "refused": d.refused(ev.reason, ev.message); break;
   }
   const busy = d.turns.some((t) => isA(t) && !t.mirrored && !t.local && t.status === "streaming");

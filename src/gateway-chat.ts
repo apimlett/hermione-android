@@ -17,6 +17,7 @@
 //   session.interrupt {session_id, execution_generation, hold_queue?}; session.steer {..., text}
 //   session.events.since {session_id, last_sequence, replay_epoch} -> {events, snapshot_required}
 //   prompt.receipt {session_id, admission_id, include_result} -> {status: queued|started|unknown|terminal, outcome}
+//   client.capabilities {client}; ping {} -> {pong} (connection-level; a retired owner refuses both)
 // One connection per open chat carries all of it (bot-chat-connection.ts); chat-sync.ts reduces the events.
 import { fetch as expoFetch } from "expo/fetch";
 import { approvalChoices, type ApprovalChoice } from "./chat-model";
@@ -56,6 +57,8 @@ export type SharedChatOptions = {
   backoff?: number[];
   /** Per-request deadline on the socket. */
   requestMs?: number;
+  /** How often an attached connection asks `ping`, which finds a retired owner's connection; 0: never. */
+  probeMs?: number;
 };
 
 /** The Origin the app's sockets send. React Native on Android adds a default https Origin unless one is
@@ -91,13 +94,35 @@ export class GatewayRpcError extends Error {
 export class BotChatRefused extends GatewayRpcError {
   constructor(reason: string, detail: string) { super(reason, detail); this.name = "BotChatRefused"; }
 }
-/** Refusals that mean "not now", not "no": Hermes's owner is restarting (`runtime_draining`, or a
- *  `runtime_retired` authority whose connection is stale; the classic CLI's OWNER_RESTART_REASONS,
- *  hermes_cli/gateway_owner_restart.py), or its store is briefly busy (`storage_unavailable`, which
- *  Hermes's own HTTP routes answer 503 for). The request is left intact: the same submission key
- *  answers with whatever it admitted once the owner is back. */
-const RETRY_LATER = new Set(["runtime_draining", "runtime_retired", "storage_unavailable"]);
-export const retryLater = (e: unknown): boolean => e instanceof GatewayRpcError && !(e instanceof BotChatRefused) && RETRY_LATER.has(e.reason);
+/** A server-side failure with no refusal reason (-32603 internal error, -32000..-32099 server errors, e.g.
+ *  while Hermes restarts): transient, but Hermes may have acted on the request before it failed. */
+export class GatewayTransient extends Error {
+  constructor(message: string) { super(message); this.name = "GatewayTransient"; }
+}
+/** Refusals that mean "not now", not "no": Hermes's owner is restarting (`runtime_draining`; the classic CLI's
+ *  OWNER_RESTART_REASONS, hermes_cli/gateway_owner_restart.py) or its store is briefly busy
+ *  (`storage_unavailable`, which Hermes's own HTTP routes answer 503 for). */
+const NOT_NOW = new Set(["runtime_draining", "storage_unavailable"]);
+/** The restart policy every request on the Bot Chat connection goes through (bot-chat-connection.ts `ask`; the
+ *  attach's own requests through its reconnect loop). How a failed request is asked again:
+ *  - "wait": Hermes said "not now" (NOT_NOW) or had a transient server error: on the same connection, after a wait;
+ *  - "reconnect": `runtime_retired`: the connection belongs to an owner that retired. Hermes refuses everything on
+ *    it and sends it nothing more, but leaves it open ("refuse so the client re-attaches",
+ *    gateway/session_controls.py dispatch): on a new connection, attached to the successor;
+ *  - "dropped": the connection closed before Hermes answered: once it has re-attached;
+ *  - "final": not at all: Hermes's answer, or a Bot Chat refused for good.
+ *  A restart refusal comes before Hermes does anything with the request (the classic CLI: "Nothing was
+ *  admitted"), so asking again is safe after one. After a dropped connection or a server error Hermes may
+ *  already have acted on it: only a request with a key (a submission key, a prompt id, a generation), or a
+ *  read, is asked again. */
+export function retryOf(e: unknown): "wait" | "reconnect" | "dropped" | "final" {
+  if (e instanceof GatewayRpcError) {
+    if (e instanceof BotChatRefused) return "final";
+    if (e.reason === "runtime_retired") return "reconnect";
+    return NOT_NOW.has(e.reason) ? "wait" : "final";
+  }
+  return e instanceof GatewayTransient ? "wait" : "dropped";
+}
 class SocketClosed extends Error {}
 const notBotChat = (e: unknown) => e instanceof GatewayRpcError && e.reason === "not_bot_chat";
 
@@ -203,7 +228,7 @@ export class GatewaySocket {
       // errors, e.g. while Hermes restarts) is transient: callers back off and retry, not give up.
       const code = Number(frame.error.code);
       if (data.reason === undefined && (code === -32603 || (code <= -32000 && code >= -32099))) {
-        w.reject(new Error(`Hermes had a transient error (${String(frame.error.message ?? code)}).`)); return;
+        w.reject(new GatewayTransient(`Hermes had a transient error (${String(frame.error.message ?? code)}).`)); return;
       }
       w.reject(new GatewayRpcError(String(data.reason ?? frame.error.message ?? "error"), typeof data.detail === "string" ? data.detail : undefined));
     } else w.resolve(frame.result);

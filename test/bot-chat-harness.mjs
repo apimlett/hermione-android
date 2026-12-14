@@ -97,7 +97,8 @@ export function open(g, extra = {}) {
   const c = { state: { turns: [], busy: false }, effects: [], events: [] };
   const host = { dispatch: (ev) => { c.events.push(ev); const r = reduceChat(c.state, ev, () => `x${n++}`); c.state = r.chat; c.effects.push(...r.effects); }, chat: () => c.state };
   const { root, ...opts } = extra;
-  c.conn = new BotChatConnection({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: g.factory ?? g, backoff: [1, 1, 1], ...opts }, root ?? BOT, host).start();
+  // probeMs 0: no liveness pings unless a test asks for them (they would add requests to every test's log).
+  c.conn = new BotChatConnection({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: g.factory ?? g, backoff: [1, 1, 1], probeMs: 0, ...opts }, root ?? BOT, host).start();
   c.send = (text, key) => {
     const id = `a-${key}`;
     c.state = { ...c.state, turns: [...c.state.turns, { id: `u-${key}`, role: 'user', text }, { id, role: 'assistant', text: '', steps: [], status: 'streaming', prompt: text, key }] };
