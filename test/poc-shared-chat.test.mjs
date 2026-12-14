@@ -28,7 +28,8 @@ function fakeGateway(answer) {
       queueMicrotask(async () => {
         const out = await answer(frame.method, frame.params, conn);
         if (this.readyState !== 1) return;
-        this.deliver(out && out.error ? { jsonrpc: '2.0', id: frame.id, error: { code: 4001, message: out.error, data: { reason: out.error } } }
+        this.deliver(out && out.error === '__internal' ? { jsonrpc: '2.0', id: frame.id, error: { code: -32603, message: 'Internal error' } }
+          : out && out.error ? { jsonrpc: '2.0', id: frame.id, error: { code: 4001, message: out.error, data: { reason: out.error } } }
           : { jsonrpc: '2.0', id: frame.id, result: out ?? {} });
         conn.after?.();
       });
@@ -296,6 +297,40 @@ test('a Retry of a connection_lost turn (a new stream, same key) shows the appro
   client(gw).streamTurn(BOT, 'deploy', a => actions.push(a), { key: 'k12' });
   await pause(60);
   assert.equal(actions.find(a => a.type === 'approval')?.approval.requestId, 'p-9');
+});
+
+test('a queued turn (no generation yet) that reconnects does not take another turn\'s open prompts', async () => {
+  const gw = fakeGateway((method, params, conn) => {
+    if (method === 'session.resume') return snapshot(gw.sockets.length > 1 ? { running: true,
+      prompts: [{ kind: 'approval', prompt_id: 'p-desk', execution_generation: 5, command: 'x', choices: ['once', 'deny'] }] } : {});
+    if (method === 'prompt.submit') { conn.after = () => conn.socket.drop(); return receipt(params.submission_id, { status: 'queued', execution_generation: undefined }); }
+    if (method === 'session.events.since') return { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 0 };
+    if (method === 'prompt.receipt') return receipt('k13', { status: 'queued', execution_generation: undefined });
+    return {};
+  });
+  const actions = [];
+  const h = client(gw).streamTurn(BOT, 'later', a => actions.push(a), { key: 'k13' });
+  await pause(60);
+  assert.ok(gw.sockets.length >= 2, 'reconnected');
+  assert.ok(!actions.some(a => a.type === 'approval'), 'the Desktop turn\'s approval is not shown on the phone turn');
+  h.abort?.(); h.close?.(); if (typeof h === 'function') h();
+});
+
+test('a transient JSON-RPC error during a turn reconnects instead of failing the turn', async () => {
+  let resumes = 0;
+  const gw = fakeGateway((method, params) => {
+    if (method === 'session.resume') { if (resumes++ === 1) return { error: '__internal' }; return snapshot(); }
+    if (method === 'prompt.submit') return receipt(params.submission_id);
+    if (method === 'session.events.since') return { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 0 };
+    if (method === 'prompt.receipt') return receipt('k14', { status: 'terminal', outcome: 'completed', result: { final_response: 'ok' } });
+    return {};
+  });
+  const actions = [];
+  client(gw).streamTurn(BOT, 'x', a => actions.push(a), { key: 'k14' });
+  await pause(20);
+  gw.sockets[0].drop();
+  await pause(80);
+  assert.equal(actions.find(a => a.type === 'done')?.status, 'completed');
 });
 
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {

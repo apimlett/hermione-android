@@ -39,7 +39,16 @@ export function applyMirror(turns: Turn[], ev: MirrorEvent, freshId: () => strin
     // mirrored turns) replaces them with the stored reply.
     return staleMirrored(turns, ev.running).reduce((t, adm) => applyStream(t, replyId(adm), [{ type: "done", status: "completed" }], freshId, at), turns);
   }
-  if (ev.type === "actions") return applyStream(turns, replyId(ev.admissionId), ev.actions, freshId, at);
+  if (ev.type === "actions") {
+    if (!ev.replace) return applyStream(turns, replyId(ev.admissionId), ev.actions, freshId, at);
+    // The whole progress so far: start the reply over (one bubble) so a reopened chat doesn't show it twice.
+    const id = replyId(ev.admissionId);
+    const reply = turns.find((t): t is AssistantTurn => t.id === id && t.role === "assistant");
+    if (!reply) return turns;
+    const reset: AssistantTurn = { ...initialTurn(id), at: reply.at, startedAt: reply.startedAt, runId: reply.runId, mirrored: true, ...(reply.prompt ? { prompt: reply.prompt } : {}) };
+    const rest = turns.filter((t) => !(t.role === "assistant" && t.runId === ev.admissionId && t.id !== id)).map((t) => (t.id === id ? reset : t));
+    return applyStream(rest, id, ev.actions, freshId, at);
+  }
   // A turn already on screen (a replay or a re-attach shows it again) is the same turn.
   if (turns.some((t) => (t.role === "assistant" && t.runId === ev.admissionId) || t.id === replyId(ev.admissionId))) return turns;
   const text = ev.text.trim();
@@ -54,8 +63,7 @@ export function applyMirror(turns: Turn[], ev: MirrorEvent, freshId: () => strin
 export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
   const running = new Set(shown.filter((t): t is AssistantTurn => t.role === "assistant" && !!t.runId && t.status === "streaming"
     && shown.some((x) => x.id === replyId(t.runId!))).map((t) => t.runId!));
-  if (!running.size) return history;
-  const out = [...history];
+  const out = keepUnstored(history, shown);
   for (const adm of running) {
     const segments = shown.filter((t) => t.role === "assistant" && t.runId === adm);
     const prompt = shown.find((t) => t.id === promptId(adm));
@@ -63,4 +71,23 @@ export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
     out.push(...segments);
   }
   return out;
+}
+
+/** Turns history has no row for but the user should keep seeing: phone-only notes (command output,
+ *  "Live updates stopped") and failed or cancelled replies with their error. One shown before a turn
+ *  history also has goes back before it; one shown after all of them goes at the end (history's new
+ *  rows are the stored form of what came before it). */
+function keepUnstored(history: Turn[], shown: Turn[]): Turn[] {
+  const stored = new Set(history.map((t) => t.id));
+  const keep = (t: Turn) => !stored.has(t.id) && ((t as { local?: boolean }).local || (t.role === "assistant" && (t.status === "failed" || t.status === "cancelled")));
+  const out = [...history];
+  let pending: Turn[] = [];
+  for (const t of shown) {
+    if (stored.has(t.id)) {
+      if (pending.length) { out.splice(out.findIndex((x) => x.id === t.id), 0, ...pending); pending = []; }
+      continue;
+    }
+    if (keep(t)) pending.push(t);
+  }
+  return [...out, ...pending];
 }

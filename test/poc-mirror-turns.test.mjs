@@ -6,6 +6,8 @@ import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 execSync('./node_modules/.bin/esbuild src/mirror-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/mirror-turns.mjs --log-level=error');
 const { applyMirror, mergeHistory, mirrorLabel } = await import('../node_modules/.cache/poc-shared-chat/mirror-turns.mjs');
+execSync('./node_modules/.bin/esbuild src/chat-model.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/chat-model.mjs --log-level=error');
+const { applyStream } = await import('../node_modules/.cache/poc-shared-chat/chat-model.mjs');
 let n = 0; const fresh = () => `x${n++}`;
 const DESKTOP = { name: 'hermes-desktop', kind: 'desktop' };
 const turn = (adm, text, extra = {}) => ({ type: 'turn', admissionId: adm, text, client: DESKTOP, inFlight: false, ...extra });
@@ -100,4 +102,31 @@ test('history turn ids are scoped to their chat, so the same row id in two profi
   const a = loadTurns(raw, [], 'bot-a').turns[0].id, b = loadTurns(raw, [], 'bot-b').turns[0].id;
   assert.notEqual(a, b);
   assert.equal(a, loadTurns(raw, [], 'bot-a').turns[0].id, 'still stable across reloads');
+});
+
+test('reopening a chat mid-turn: the in-flight backfill replaces the shown reply instead of doubling it', () => {
+  let t = applyMirror(history, turn('adm-r', 'go'), fresh);
+  t = applyMirror(t, acts('adm-r', { type: 'delta', text: 'Hello wor' }), fresh);
+  t = applyMirror(t, turn('adm-r', 'go', { inFlight: true }), fresh); // the new mirror begins it again
+  t = applyMirror(t, { ...acts('adm-r', { type: 'delta', text: 'Hello wor' }), replace: true }, fresh);
+  assert.equal(t.filter(x => x.runId === 'adm-r').map(x => x.text).join(''), 'Hello wor');
+});
+
+test('a history reload keeps phone-only notes and failed or cancelled replies it has no row for', () => {
+  const local = { id: 'a-local', role: 'assistant', text: 'model: x', steps: [], status: 'completed', local: true };
+  const failed = { id: 'm-adm-f', role: 'assistant', text: '', steps: [], status: 'failed', error: 'boom', runId: 'adm-f', mirrored: true };
+  const shown = [...history, { id: 'mu-adm-f', role: 'user', text: 'try', mirrorOf: 'adm-f' }, failed, local];
+  const reloaded = [...history, { id: 'h3', role: 'user', text: 'try' }];
+  const merged = mergeHistory(reloaded, shown);
+  assert.deepEqual(merged.map(x => x.id), ['h1', 'h2', 'h3', 'm-adm-f', 'a-local']);
+});
+
+test("a phone reply's stream never spills into a mirrored reply opened after it", () => {
+  const phone = { id: 'a1', role: 'assistant', text: 'mine', steps: [], status: 'streaming', runId: 'adm-p' };
+  const mirrored = { id: 'm-adm-x', role: 'assistant', text: '', steps: [], status: 'streaming', runId: 'adm-x', mirrored: true };
+  const out = applyStream([phone, mirrored], 'a1', [{ type: 'delta', text: '!' }, { type: 'done', status: 'completed' }], fresh);
+  assert.equal(out[0].text, 'mine!');
+  assert.equal(out[0].status, 'completed');
+  assert.equal(out[1].text, '');
+  assert.equal(out[1].status, 'streaming');
 });

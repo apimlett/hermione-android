@@ -189,6 +189,12 @@ export class GatewaySocket {
     clearTimeout(w.timer);
     if (frame.error) {
       const data = frame.error.data ?? {};
+      // A server-side failure with no refusal reason (-32603 internal error, -32000..-32099 server
+      // errors, e.g. while Hermes restarts) is transient: callers back off and retry, not give up.
+      const code = Number(frame.error.code);
+      if (data.reason === undefined && (code === -32603 || (code <= -32000 && code >= -32099))) {
+        w.reject(new Error(`Hermes had a transient error (${String(frame.error.message ?? code)}).`)); return;
+      }
       w.reject(new GatewayRpcError(String(data.reason ?? frame.error.message ?? "error"), typeof data.detail === "string" ? data.detail : undefined));
     } else w.resolve(frame.result);
   }
@@ -363,9 +369,10 @@ export class GatewayChatClient implements ChatClient {
       return [...(text ? [{ type: "final", text } as TurnAction] : []), { type: "done", status: "completed" }];
     };
     const restorePrompts = (snap: any) => {
+      if (turn.generation === undefined) return; // not started (queued): any open prompt is another turn's
       const listed = new Set<string>();
       for (const p of Array.isArray(snap?.prompts) ? snap.prompts : []) {
-        if (typeof p?.prompt_id !== "string" || (turn.generation !== undefined && p.execution_generation !== turn.generation)) continue;
+        if (typeof p?.prompt_id !== "string" || p.execution_generation !== turn.generation) continue;
         listed.add(p.prompt_id);
         if (!promptsShown.has(p.prompt_id)) for (const a of gatewayActions({ type: `${p.kind}.request`, payload: p }, admission)) emit(a);
       }

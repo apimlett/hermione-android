@@ -53,6 +53,7 @@ function gateway({ snapshot = {}, ring = [], since, refuse } = {}) {
         queueMicrotask(() => {
           let result = {};
           const reason = refuse?.(frame.method, frame.params, s);
+          if (reason && typeof reason === 'object') { s.deliver({ jsonrpc: '2.0', id: frame.id, error: reason }); return; } // a raw JSON-RPC error
           if (reason) { s.deliver({ jsonrpc: '2.0', id: frame.id, error: { code: 4003, message: reason, data: { reason } } }); return; }
           if (frame.method === 'session.resume') { s.attached = true; result = { ...state.snapshot, last_sequence: seq }; }
           else if (frame.method === 'session.events.since') result = since ? since(frame.params, ring, s) : { events: ring.filter(e => e.seq > frame.params.last_sequence), snapshot_required: false, replay_epoch: 'e1', latest_seq: seq };
@@ -175,6 +176,36 @@ test('attaching while a Desktop turn is in flight shows its progress so far, ope
   await pause();
   assert.equal(text(events, 'adm-run'), 'Working');
   assert.equal(events.at(-1).actions.at(-1).type, 'done');
+  h.close();
+});
+
+test('the in-flight backfill arrives as one batch that replaces what a reopened chat already shows', async () => {
+  const st = { admission_id: 'adm-run', execution_generation: 6 };
+  const ring = [
+    { type: 'message.start', session_id: BOT, payload: {}, replay_epoch: 'e1', seq: 1, ...st },
+    { type: 'message.delta', session_id: BOT, payload: { text: 'Hello ' }, replay_epoch: 'e1', seq: 2, ...st },
+    { type: 'message.delta', session_id: BOT, payload: { text: 'wor' }, replay_epoch: 'e1', seq: 3, ...st },
+  ];
+  const g = gateway({ ring, snapshot: { running: true, execution_generation: 6,
+    pending: [{ admission_id: 'adm-run', input_id: 'desk-y', text: 'job', status: 'started', execution_generation: 6, client: DESKTOP }] } });
+  const { h, events } = watch(g);
+  await pause();
+  const batches = events.filter(e => e.type === 'actions');
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].replace, true);
+  assert.equal(text(events, 'adm-run'), 'Hello wor');
+  h.close();
+});
+
+test('a transient JSON-RPC error (internal error) on re-attach is retried, not treated as a refusal', async () => {
+  let fails = 1;
+  const g = gateway({ refuse: (method) => method === 'session.resume' && fails-- > 0 ? { code: -32603, message: 'Internal error' } : null });
+  const events = [];
+  const h = client(g).watch(BOT, (e) => events.push(e));
+  await pause(60);
+  assert.ok(!events.some(e => e.type === 'refused'), 'not a refusal');
+  assert.ok(g.sockets.length >= 2, 'reconnected');
+  assert.equal(g.sockets.at(-1).attached, true);
   h.close();
 });
 

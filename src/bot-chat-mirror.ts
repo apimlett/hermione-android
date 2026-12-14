@@ -25,7 +25,9 @@ export type MirrorEvent =
   /** Another surface's turn started (or was already running when the phone attached: inFlight). ``text``
    *  is "" for an automation or hidden turn (no user bubble). */
   | { type: "turn"; admissionId: string; text: string; client: { name?: string; kind?: string } | null; inFlight: boolean }
-  | { type: "actions"; admissionId: string; actions: TurnAction[] }
+  /** ``replace``: the in-flight backfill of a turn, its whole progress so far: it replaces what the chat
+   *  shows for it (a reopened chat already shows part of it). */
+  | { type: "actions"; admissionId: string; actions: TurnAction[]; replace?: boolean }
   /** A fresh attach: the admissions running now. A mirrored reply the chat still shows as running that
    *  isn't listed ended while no mirror was watching (the user left the chat): the app ends it and
    *  reloads history. */
@@ -57,6 +59,8 @@ export class BotChatMirror {
   private wake: (() => void) | null = null;
   /** `root` is what the mirror resumes by (stable across compaction); `tip` is the segment events name. */
   private ids: BotChatIds;
+  /** Collecting an in-flight backfill: apply() gathers actions here instead of emitting them. */
+  private backfill: TurnAction[] | null = null;
   private get sessionId() { return this.ids.tip; }
   constructor(private o: SharedChatOptions, sessionId: string, private emit: (e: MirrorEvent) => void) {
     this.ids = { root: sessionId, tip: sessionId };
@@ -154,9 +158,15 @@ export class BotChatMirror {
     if (!row || this.ended.has(adm) || GatewayChatClient.isOwn(adm, row.input_id)) return;
     this.begin(adm, row, true, row.execution_generation);
     const r = await sock.request<any>("session.events.since", { session_id: this.sessionId, last_sequence: Math.max(0, this.lastSeq - BACKFILL), ...(this.epoch ? { replay_epoch: this.epoch } : {}) }).catch(() => null);
-    if (r && !r.snapshot_required)
-      for (const ev of Array.isArray(r.events) ? r.events : [])
-        if (ev?.admission_id === adm && ev.type !== "message.start" && Number(ev.seq) <= this.lastSeq) this.apply(adm, ev);
+    if (r && !r.snapshot_required) {
+      const batch: TurnAction[] = [];
+      this.backfill = batch;
+      try {
+        for (const ev of Array.isArray(r.events) ? r.events : [])
+          if (ev?.admission_id === adm && ev.type !== "message.start" && Number(ev.seq) <= this.lastSeq) this.apply(adm, ev);
+      } finally { this.backfill = null; }
+      if (batch.length && this.shown.has(adm)) this.emit({ type: "actions", admissionId: adm, actions: batch, replace: true });
+    }
     for (const p of Array.isArray(snap?.prompts) ? snap.prompts : [])
       if (p && p.execution_generation === row.execution_generation && typeof p.prompt_id === "string")
         this.apply(adm, { type: `${p.kind}.request`, payload: p, admission_id: adm, execution_generation: p.execution_generation });
@@ -240,15 +250,18 @@ export class BotChatMirror {
       return true;
     });
     if (!actions.length) return;
-    if (actions.some((a) => a.type === "done")) this.finish(adm, actions);
+    if (this.backfill && !actions.some((a) => a.type === "done")) { this.backfill.push(...actions); return; }
+    const replace = !!this.backfill;
+    if (this.backfill?.length) { actions.unshift(...this.backfill); this.backfill.length = 0; }
+    if (actions.some((a) => a.type === "done")) this.finish(adm, actions, replace);
     else this.emit({ type: "actions", admissionId: adm, actions });
   }
 
-  private finish(adm: string, actions: TurnAction[]) {
+  private finish(adm: string, actions: TurnAction[], replace = false) {
     this.shown.delete(adm);
     this.ended.add(adm);
     while (this.ended.size > REMEMBERED) this.ended.delete(this.ended.values().next().value as string);
     GatewayChatClient.forgetLive(adm);
-    this.emit({ type: "actions", admissionId: adm, actions });
+    this.emit({ type: "actions", admissionId: adm, actions, ...(replace ? { replace: true } : {}) });
   }
 }

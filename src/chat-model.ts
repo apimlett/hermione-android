@@ -136,7 +136,10 @@ export function applyStream(turns: Turn[], anchorId: string, actions: TurnAction
   const anchor = turns.findIndex((t) => t.id === anchorId && t.role === "assistant");
   if (anchor === -1) return turns;
   let end = anchor;
-  while (end + 1 < turns.length && turns[end + 1].role === "assistant" && (turns[end + 1] as AssistantTurn).status === "streaming") end++;
+  // This reply's own segments only: a different run (another surface's mirrored reply) is never one.
+  const own = turns[anchor] as AssistantTurn;
+  const sameRun = (t: AssistantTurn) => !!t.mirrored === !!own.mirrored && (!t.runId || !own.runId || t.runId === own.runId);
+  while (end + 1 < turns.length && turns[end + 1].role === "assistant" && (turns[end + 1] as AssistantTurn).status === "streaming" && sameRun(turns[end + 1] as AssistantTurn)) end++;
   const head = turns.slice(0, anchor);
   const segment = turns.slice(anchor, end + 1) as AssistantTurn[];
   const tail = turns.slice(end + 1);
