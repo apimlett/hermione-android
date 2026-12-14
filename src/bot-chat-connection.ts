@@ -1,0 +1,247 @@
+// One gateway connection per open shared Bot Chat (docs/prd/shared-conversation.md, "Sync model v2"). The
+// same socket sends the phone's turns, answers prompts, stops and steers, and receives every surface's
+// turns. This file is transport only: the attach order, the replay cursor, reconnects with backoff and the
+// requests. What each event means for the chat is chat-sync.ts's reducer (host.dispatch).
+//
+// Mirroring is the gateway's own multi-surface mechanism, the one the classic CLI uses for its
+// "── continued on Desktop ──" lines (hermes_cli/gateway_tools_notify.py viewer_turn_event): every attached
+// viewer receives every frame of the session (gateway/session_events.py SessionEvents fanout); execution
+// frames carry the turn's admission_id and execution_generation; the owner publishes the pending admission
+// rows in session.info with each row's input_id (its prompt.submit submission_id) and client label
+// (gateway/session_authority.py _publish_pending). A row whose input_id is one of the phone's submission
+// keys is the phone's own turn (the CLI's mark_own, hermes_cli/gateway_connection.py).
+import type { ApprovalChoice } from "./chat-model";
+import { emptySync, generationOf, ownRunning, type ChatState, type SyncEvent } from "./chat-sync";
+import { attachBotChat, type BotChatIds, DEFAULT_BACKOFF, GatewayRpcError, GatewaySocket, SHARED_CHAT_CLIENT, type SharedChatOptions } from "./gateway-chat";
+import type { TurnInput } from "./run-stream";
+
+export type BotChatHost = { dispatch(ev: SyncEvent): void; chat(): ChatState | undefined };
+/** What app-state uses: the turn controls mirror ChatClient's, so the UI code is the same in both modes. */
+export type BotChatHandle = {
+  send(turnId: string, input: TurnInput, key: string): void;
+  approve(runId: string, requestId: string, executionGeneration: number, choice: ApprovalChoice): Promise<unknown>;
+  clarify(runId: string, requestId: string, executionGeneration: number, answer: string): Promise<unknown>;
+  stop(runId: string): Promise<unknown>;
+  steer(runId: string, text: string): Promise<void>;
+  /** The app went to the background (true) or came back. In the background the socket is paused unless
+   *  the phone's own turn is in flight; it then keeps it quietly (no reconnecting state, no budget). */
+  background(on: boolean): void;
+  close(): void;
+  /** Closed for good (closed by the app, or the Bot Chat was refused): reopening the chat opens a new one. */
+  readonly closed: boolean;
+};
+
+const BACKFILL = 400; // frames of the replay ring read for turns already running at an attach
+export const TEXT_ONLY = "Images and files can't be sent to the shared Bot Chat from the phone yet. Send the text on its own, or attach it on Hermes Desktop.";
+
+export class BotChatConnection implements BotChatHandle {
+  private sock: GatewaySocket | null = null;
+  private live = false;
+  closed = false;
+  private bg = false;
+  private attached = false;
+  private ids: BotChatIds;
+  private epoch: string | undefined;
+  private lastSeq = 0;
+  /** Sends without a receipt yet; after a drop they're submitted again with the same key (Hermes keeps one admission). */
+  private outbox: { turnId: string; text: string; key: string; inFlight: boolean }[] = [];
+  private wake: (() => void) | null = null;
+  private waiting: { resolve: () => void; reject: (e: Error) => void }[] = [];
+
+  constructor(private o: SharedChatOptions, root: string, private host: BotChatHost) {
+    this.ids = { root, tip: root };
+  }
+
+  start() { void this.loop(); return this; }
+
+  private ownBusy() { return this.outbox.length > 0 || ownRunning(this.host.chat()).length > 0 || !!this.host.chat()?.busy; }
+
+  private sleep(ms: number) {
+    return new Promise<void>((r) => {
+      const t = setTimeout(() => { this.wake = null; r(); }, ms);
+      this.wake = () => { clearTimeout(t); this.wake = null; r(); };
+    });
+  }
+
+  private async loop() {
+    const backoff = this.o.backoff ?? DEFAULT_BACKOFF;
+    let failures = 0, lost = false;
+    while (!this.closed) {
+      if (this.bg && !this.ownBusy()) { await this.sleep(60_000); continue; }
+      try {
+        const sock = await this.connect();
+        failures = 0; lost = false;
+        await new Promise<void>((r) => { sock.onClose = () => r(); if (sock.closed) r(); });
+      } catch (e) {
+        this.sock?.close(); // a half-attached socket is never reused
+        if (this.closed) return;
+        if (e instanceof GatewayRpcError) {
+          // A refusal, not a dropped connection (a stale id was already looked up again in
+          // attachBotChat): retrying would repeat it forever, so stop and say why.
+          this.closed = true; this.live = false; this.rejectWaiting(new Error(e.detail || e.reason));
+          this.outbox = [];
+          this.host.dispatch({ type: "refused", reason: e.reason, message: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the Bot Chat (${e.reason}).` });
+          return;
+        }
+        failures++;
+        if (!this.bg && !lost && failures >= backoff.length && this.ownBusy()) {
+          // The phone's own turns can't wait any longer: they fail as connection_lost (Retry reuses the
+          // key, so Hermes keeps one admission). The connection itself keeps trying while it's open.
+          lost = true; this.outbox = [];
+          this.host.dispatch({ type: "lost", error: `Couldn't reach Hermes through the bridge (${(e as Error)?.message ?? e}).` });
+        }
+      }
+      this.live = false;
+      if (this.closed) return;
+      if (!this.bg) this.host.dispatch({ type: "status", status: "reconnecting" });
+      if (this.bg && !this.ownBusy()) continue;
+      await this.sleep(backoff[Math.min(Math.max(failures - 1, 0), backoff.length - 1)]);
+    }
+  }
+
+  private async connect(): Promise<GatewaySocket> {
+    const sock = await GatewaySocket.open(this.o);
+    this.sock = sock;
+    if (this.closed) { sock.close(); return sock; }
+    // Live frames wait until the replay is applied: one handled first would raise lastSeq past the
+    // replayed frames, and they'd be dropped as already seen.
+    let held: any[] | null = [];
+    sock.onEvent = (ev) => { if (held) held.push(ev); else this.event(ev); };
+    // A label for "continued on ..." lines in other surfaces; attribution only, never a grant.
+    void sock.request("client.capabilities", { client: SHARED_CHAT_CLIENT }).catch(() => {});
+    // A re-attach asks for the frames missed since the last one seen, then resumes the same id (the
+    // order Hermes's catch-up expects, gateway/session_events.py:201-213). omit_messages: history comes
+    // from the bridge's transcript read (gateway/session_controls.py:816-818).
+    const again = this.attached;
+    const { snap, since, moved, ids } = await attachBotChat(sock, this.o, this.ids,
+      again ? { lastSeq: this.lastSeq, ...(this.epoch ? { epoch: this.epoch } : {}) } : undefined);
+    if (ids) this.ids = ids;
+    const replay: any[] | null = again && !moved && since && !since.snapshot_required ? (Array.isArray(since.events) ? since.events : []) : null;
+    for (const ev of replay ?? []) this.event(ev);
+    let backfill: any[] | null = null;
+    if (!replay) {
+      this.epoch = snap?.replay_epoch; this.lastSeq = Number(snap?.last_sequence ?? 0);
+      // Turns already running: their progress so far is in the replay ring.
+      const running = (Array.isArray(snap?.pending) ? snap.pending : []).some((r: any) => r?.status === "started");
+      if (running) {
+        const r = await sock.request<any>("session.events.since", { session_id: this.ids.tip, last_sequence: Math.max(0, this.lastSeq - BACKFILL), ...(this.epoch ? { replay_epoch: this.epoch } : {}) }).catch(() => null);
+        if (r && !r.snapshot_required && Array.isArray(r.events)) backfill = r.events;
+      }
+    }
+    this.attached = true;
+    this.host.dispatch({ type: "attached", snapshot: snap ?? {}, fresh: !again, gap: again && !replay, backfill });
+    this.live = true;
+    this.host.dispatch({ type: "status", status: "live" });
+    const live = held; held = null;
+    for (const ev of live) this.event(ev);
+    for (const w of this.waiting.splice(0)) w.resolve();
+    if (again) {
+      // The phone's own turns that may have ended unseen: their receipts say how (never resubmitted).
+      for (const adm of ownRunning(this.host.chat()))
+        void sock.request<any>("prompt.receipt", { session_id: this.ids.tip, admission_id: adm, include_result: true })
+          .then((rc) => this.host.dispatch({ type: "receipt", admissionId: adm, receipt: rc }), () => {});
+    }
+    this.flush();
+    return sock;
+  }
+
+  private event(ev: any) {
+    if (!ev || (ev.session_id && ev.session_id !== this.ids.tip)) return;
+    const seq = Number(ev.seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      if ((ev.replay_epoch ?? this.epoch) === this.epoch && seq <= this.lastSeq) return; // seen already
+      this.lastSeq = seq;
+    }
+    if (typeof ev.replay_epoch === "string") this.epoch = ev.replay_epoch;
+    if (ev.type === "session.replay_gap") { this.sock?.close(); return; } // re-attach, as the CLI does
+    this.host.dispatch({ type: "frame", ev });
+  }
+
+  /** Submit what has no receipt yet. A send whose socket dropped stays queued and goes again, same key. */
+  private flush() {
+    const sock = this.sock;
+    if (!this.live || !sock || sock.closed) return;
+    for (const item of this.outbox) {
+      if (item.inFlight) continue;
+      item.inFlight = true;
+      sock.request<any>("prompt.submit", { session_id: this.ids.tip, text: item.text, submission_id: item.key }).then((r) => {
+        this.outbox = this.outbox.filter((x) => x !== item);
+        this.host.dispatch({ type: "admitted", turnId: item.turnId, receipt: r });
+      }, (e) => {
+        item.inFlight = false;
+        if (!(e instanceof GatewayRpcError)) return; // the socket dropped: sent again after the re-attach
+        this.outbox = this.outbox.filter((x) => x !== item);
+        this.host.dispatch({ type: "submitFailed", turnId: item.turnId, code: e.reason, error: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the message (${e.reason}).` });
+      });
+    }
+  }
+
+  send(turnId: string, input: TurnInput, key: string) {
+    if (typeof input !== "string") {
+      if (input.some((p) => p.type !== "text")) { this.host.dispatch({ type: "submitFailed", turnId, code: "attachments_unsupported", error: TEXT_ONLY }); return; }
+      input = input.map((p) => (p.type === "text" ? p.text : "")).join("\n");
+    }
+    // Marked before sending: its pending row or its first frames may arrive before the receipt.
+    this.host.dispatch({ type: "submit", turnId, key });
+    if (this.closed) { this.host.dispatch({ type: "submitFailed", turnId, code: "closed", error: "The Bot Chat connection is closed; reopen the chat and try again." }); return; }
+    this.outbox.push({ turnId, text: input, key, inFlight: false });
+    this.wake?.();
+    this.flush();
+  }
+
+  /** A request on the live socket; while it's re-attaching, waits up to one request deadline for it. */
+  private async request<T = any>(method: string, params: Record<string, unknown>): Promise<T> {
+    if (this.closed) throw new Error("The Bot Chat connection is closed.");
+    if (!this.live) {
+      this.wake?.();
+      await new Promise<void>((resolve, reject) => {
+        const w = { resolve: () => { clearTimeout(t); resolve(); }, reject: (e: Error) => { clearTimeout(t); reject(e); } };
+        const t = setTimeout(() => { this.waiting = this.waiting.filter((x) => x !== w); reject(new Error("Not connected to Hermes right now; try again in a moment.")); }, this.o.requestMs ?? 20000);
+        this.waiting.push(w);
+      });
+    }
+    return this.sock!.request<T>(method, { session_id: this.ids.tip, ...params });
+  }
+  private rejectWaiting(e: Error) { for (const w of this.waiting.splice(0)) w.reject(e); }
+
+  /** The generation Stop and Steer must name: the turn's own, never just whatever runs now. */
+  private async generation(runId: string): Promise<number> {
+    const known = generationOf(this.host.chat()?.sync, runId);
+    if (known !== undefined) return known;
+    const rc = await this.request<any>("prompt.receipt", { admission_id: runId });
+    if (rc?.status === "queued") throw new Error("The turn hasn't started yet.");
+    if (rc?.status !== "started" || typeof rc.execution_generation !== "number") throw new Error("This turn already ended.");
+    return rc.execution_generation;
+  }
+
+  approve(_runId: string, requestId: string, executionGeneration: number, choice: ApprovalChoice) {
+    if (!requestId) return Promise.reject(new Error("This approval has no request id; refresh the chat and try again."));
+    return this.request("approval.respond", { execution_generation: executionGeneration, prompt_id: requestId, choice });
+  }
+  clarify(_runId: string, requestId: string, executionGeneration: number, answer: string) {
+    if (!requestId) return Promise.reject(new Error("This question has no request id; refresh the chat and try again."));
+    return this.request("clarify.respond", { execution_generation: executionGeneration, prompt_id: requestId, answer });
+  }
+  /** A Stop holds the queue behind it (Desktop's Stop does too) where the owner supports it. */
+  async stop(runId: string) {
+    const gen = await this.generation(runId);
+    return this.request("session.interrupt", { execution_generation: gen, ...((this.host.chat()?.sync ?? emptySync()).holdQueue ? { hold_queue: true } : {}) });
+  }
+  async steer(runId: string, text: string) {
+    const gen = await this.generation(runId);
+    const ack = await this.request<any>("session.steer", { execution_generation: gen, text });
+    if (ack?.status === "rejected") throw new Error("Hermes didn't take the addition; send it as a new message.");
+  }
+
+  background(on: boolean) {
+    this.bg = on;
+    if (on && !this.ownBusy()) { this.live = false; this.sock?.close(); this.host.dispatch({ type: "status", status: "paused" }); return; }
+    this.wake?.();
+  }
+
+  close() {
+    this.closed = true; this.live = false;
+    this.wake?.(); this.sock?.close();
+    this.rejectWaiting(new Error("The Bot Chat connection is closed."));
+  }
+}

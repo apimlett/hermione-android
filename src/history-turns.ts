@@ -47,5 +47,7 @@ export function historyRefreshCanApply(startedWith: Turn[], current: Turn[] | un
 export const loadTurns = (raw: unknown, shown: Turn[] = [], scope = "") => {
   const history = parseMessages(raw);
   const turns = toTurns(history, keptSteps(shown, history, stepsFromHistory(raw)), scope);
-  return { history, turns: preserveHistoryIds(turns, shown) };
+  // A row the server names keeps its own id (the shared chat merges by it); only unnamed rows borrow a shown id.
+  const kept = preserveHistoryIds(turns, shown);
+  return { history, turns: turns.map((t, i) => (history[i].id ? t : kept[i])) };
 };

@@ -1,0 +1,319 @@
+// The shared Bot Chat's sync reducer (src/chat-sync.ts): one pure function owns how a chat changes on
+// gateway events, the phone's own sends, attaches, connection status and history reloads. No sockets here;
+// test/poc-bot-chat-connection.test.mjs drives the same reducer through the real connection.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+execSync('./node_modules/.bin/esbuild src/chat-sync.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/chat-sync.mjs --log-level=error');
+const { reduceChat, mergeHistory, mirrorLabel, generationOf, ownRunning } = await import('../node_modules/.cache/poc-shared-chat/chat-sync.mjs');
+
+const DESKTOP = { name: 'hermes-desktop', kind: 'desktop' };
+/** A chat driven by reducer events; `effects` collects what the app would do. */
+function chat(turns = []) {
+  let n = 0, seq = 0;
+  const c = { state: { turns, busy: false }, effects: [] };
+  c.on = (ev) => { const r = reduceChat(c.state, ev, () => `x${n++}`, 1000); c.state = r.chat; c.effects.push(...r.effects); return r.effects; };
+  c.frame = (type, payload = {}, stamp = {}) => c.on({ type: 'frame', ev: { type, session_id: 'S', payload, seq: ++seq, replay_epoch: 'e1', ...stamp } });
+  c.row = (adm, extra = {}) => ({ admission_id: adm, input_id: `desk-${adm}`, text: 'deploy', status: 'started', execution_generation: 6, client: DESKTOP, automation: false, display_kind: null, ...extra });
+  c.info = (...rows) => c.frame('session.info', { pending: rows });
+  c.turns = () => c.state.turns;
+  c.ids = () => c.state.turns.map(t => t.id);
+  c.find = (id) => c.state.turns.find(t => t.id === id);
+  c.attach = (snapshot = {}, extra = {}) => c.on({ type: 'attached', snapshot: { session_id: 'S', replay_epoch: 'e1', last_sequence: seq, pending: [], prompts: [], ...snapshot }, fresh: false, gap: false, ...extra });
+  return c;
+}
+const st = (adm, gen = 6) => ({ admission_id: adm, execution_generation: gen });
+const mine = (c, id = 'a1', key = 'k1', text = 'mine') => {
+  c.state = { ...c.state, turns: [...c.state.turns, { id: `u-${id}`, role: 'user', text }, { id, role: 'assistant', text: '', steps: [], status: 'streaming', prompt: text, key }] };
+  c.on({ type: 'submit', turnId: id, key });
+};
+const history = [{ id: 'h1', role: 'user', text: 'earlier' }, { id: 'h2', role: 'assistant', text: 'reply', steps: [], status: 'completed' }];
+
+test('another surface\'s turn: labelled prompt, streaming reply, tool steps, completion; late frames change nothing', () => {
+  const c = chat([...history]);
+  c.attach({}, { fresh: true });
+  c.info(c.row('adm-d'));
+  c.frame('message.start', {}, st('adm-d'));
+  c.frame('message.delta', { text: 'Desk' }, st('adm-d'));
+  c.frame('tool.start', { name: 'terminal', preview: 'make' }, st('adm-d'));
+  c.frame('tool.complete', { name: 'terminal', summary: 'ok' }, st('adm-d'));
+  c.frame('message.delta', { text: 'top' }, st('adm-d'));
+  assert.deepEqual(c.ids().slice(2, 4), ['mu-adm-d', 'm-adm-d']);
+  assert.deepEqual(c.find('mu-adm-d'), { id: 'mu-adm-d', role: 'user', text: 'deploy', at: 1000, via: 'Desktop', mirrorOf: 'adm-d' });
+  assert.equal(c.state.busy, false, 'another surface\'s turn never makes the phone busy');
+  c.frame('message.complete', { text: 'Desktop done', status: 'complete' }, st('adm-d'));
+  const reply = c.turns().filter(t => t.runId === 'adm-d');
+  assert.equal(reply.at(-1).text, 'Desktop done');
+  assert.ok(reply.every(t => t.status === 'completed'));
+  assert.deepEqual(c.effects.filter(e => e.type === 'done').map(e => [e.turnId, e.own, e.status]), [['m-adm-d', false, 'completed']]);
+  const before = c.turns();
+  c.frame('message.delta', { text: 'late' }, st('adm-d'));
+  assert.equal(c.turns(), before);
+});
+
+test('automation and hidden turns show their reply without inventing a user message; frames before the row wait for it', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-a', { automation: true }), c.row('adm-h', { display_kind: 'hidden' }));
+  c.frame('message.start', {}, st('adm-a')); c.frame('message.start', {}, st('adm-h'));
+  assert.deepEqual(c.ids().slice(2), ['m-adm-a', 'm-adm-h']);
+  c.frame('message.start', {}, st('adm-late')); c.frame('message.delta', { text: 'Hi' }, st('adm-late'));
+  assert.ok(!c.find('m-adm-late'), 'held until its row says whose it is');
+  c.info(c.row('adm-late', { client: { kind: 'tui' } }));
+  assert.equal(c.find('m-adm-late').text, 'Hi');
+  assert.equal(c.find('mu-adm-late').via, 'TUI');
+});
+
+test('own-turn dedupe: the phone\'s send is never mirrored, whether its row, its frames or its receipt comes first', () => {
+  for (const order of ['row-first', 'frames-first', 'receipt-first']) {
+    const c = chat([...history]);
+    mine(c);
+    const row = c.row('adm-p', { input_id: 'k1', client: { name: 'hermione-android', kind: 'mobile' }, text: 'mine' });
+    const receipt = { admission_id: 'adm-p', status: 'started', execution_generation: 5 };
+    if (order === 'row-first') c.info(row);
+    if (order === 'receipt-first') c.on({ type: 'admitted', turnId: 'a1', receipt });
+    c.frame('message.start', {}, st('adm-p', 5));
+    c.frame('message.delta', { text: 'Hel' }, st('adm-p', 5));
+    if (order === 'frames-first') { assert.equal(c.find('a1').text, '', 'held: whose it is is not known yet'); c.on({ type: 'admitted', turnId: 'a1', receipt }); }
+    if (order === 'row-first') c.on({ type: 'admitted', turnId: 'a1', receipt });
+    if (order === 'receipt-first') c.info(row);
+    c.frame('message.delta', { text: 'lo' }, st('adm-p', 5));
+    assert.ok(!c.turns().some(t => t.mirrored || t.mirrorOf), order);
+    assert.equal(c.find('a1').text, 'Hello', order);
+    assert.equal(c.find('a1').runId, 'adm-p', order);
+    assert.equal(c.state.busy, true);
+    c.frame('message.complete', { text: 'Hello', status: 'complete' }, st('adm-p', 5));
+    assert.equal(c.state.busy, false);
+    assert.deepEqual(c.effects.filter(e => e.type === 'done').map(e => [e.turnId, e.own]), [['a1', true]], order);
+  }
+});
+
+test('a fast own turn that completes before its receipt is kept, not read back from history', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.frame('message.start', {}, st('adm-p', 5));
+  c.frame('message.complete', { text: 'quick', status: 'complete' }, st('adm-p', 5));
+  assert.ok(!c.effects.some(e => e.type === 'loadHistory'));
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  assert.equal(c.find('a1').text, 'quick');
+  assert.equal(c.find('a1').status, 'completed');
+});
+
+test('a frame that arrives without an admission id goes to the running turn of its generation', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.frame('message.delta', { text: 'by generation' }, { execution_generation: 5 });
+  assert.equal(c.find('a1').text, 'by generation');
+});
+
+test('reconnect with replay: replayed frames continue the turns, nothing is reloaded', () => {
+  const c = chat([...history]);
+  c.attach({}, { fresh: true });
+  c.info(c.row('adm-n'));
+  c.frame('message.start', {}, st('adm-n')); c.frame('message.delta', { text: 'A' }, st('adm-n'));
+  c.on({ type: 'status', status: 'reconnecting' });
+  c.frame('message.delta', { text: 'B' }, st('adm-n')); // replayed
+  c.attach({ pending: [c.row('adm-n')] }); // not fresh, no gap
+  c.on({ type: 'status', status: 'live' });
+  c.frame('message.delta', { text: 'C' }, st('adm-n'));
+  assert.equal(c.find('m-adm-n').text, 'ABC');
+  assert.ok(!c.effects.some(e => e.type === 'loadHistory'));
+  assert.equal(c.turns().filter(t => t.id === 'mu-adm-n').length, 1);
+});
+
+test('reconnect without replay: turns that ended while away end, running ones continue, history is reloaded and merged', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-gone'), c.row('adm-still'));
+  c.frame('message.start', {}, st('adm-gone')); c.frame('message.delta', { text: 'half' }, st('adm-gone'));
+  c.frame('message.start', {}, st('adm-still')); c.frame('message.delta', { text: 'run' }, st('adm-still'));
+  c.attach({ pending: [c.row('adm-still')] }, { gap: true });
+  assert.equal(c.find('m-adm-gone').status, 'completed');
+  assert.equal(c.find('m-adm-still').status, 'streaming');
+  assert.ok(c.effects.some(e => e.type === 'loadHistory'));
+  c.on({ type: 'history', turns: [...history, { id: 'h3', role: 'user', text: 'deploy' }, { id: 'h4', role: 'assistant', text: 'whole reply', steps: [], status: 'completed', prompt: 'deploy' }, { id: 'h5', role: 'user', text: 'deploy' }] });
+  // The ended turn takes its stored form; the running one stays after history, without repeating its prompt.
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'm-adm-still']);
+  c.frame('message.delta', { text: 'ning' }, st('adm-still'));
+  assert.equal(c.find('m-adm-still').text, 'running');
+});
+
+test('mid-turn attach: a running turn is shown from the replay ring with its open prompts; a reopened chat is rebuilt, not doubled', () => {
+  const ring = [
+    { type: 'message.start', session_id: 'S', payload: {}, seq: 1, ...st('adm-r') },
+    { type: 'message.delta', session_id: 'S', payload: { text: 'Hello ' }, seq: 2, ...st('adm-r') },
+    { type: 'approval.request', session_id: 'S', payload: { kind: 'approval', prompt_id: 'p-1', execution_generation: 6, command: 'x', choices: ['once', 'deny'] }, seq: 3, ...st('adm-r') },
+    { type: 'message.delta', session_id: 'S', payload: { text: 'wor' }, seq: 4, ...st('adm-r') },
+  ];
+  const c = chat([...history]);
+  const snap = { last_sequence: 4, pending: [chat().row('adm-r', { text: 'long job' })], prompts: [{ kind: 'approval', prompt_id: 'p-1', execution_generation: 6, command: 'x', choices: ['once', 'deny'] }] };
+  c.attach(snap, { fresh: true, backfill: ring });
+  assert.equal(c.find('m-adm-r').text, 'Hello wor');
+  assert.equal(c.find('m-adm-r').approval.requestId, 'p-1');
+  assert.equal(c.effects.filter(e => e.type === 'approval').length, 1, 'the open prompt is announced once (ring and snapshot agree)');
+  // The chat is closed and reopened while the turn runs: a new connection attaches fresh again.
+  c.attach(snap, { fresh: true, backfill: ring });
+  assert.equal(c.turns().filter(t => t.runId === 'adm-r').map(t => t.text).join(''), 'Hello wor');
+  assert.equal(c.effects.filter(e => e.type === 'approval').length, 1, 'not announced again');
+  assert.deepEqual(c.ids().filter(id => id.includes('adm-r')), ['mu-adm-r', 'm-adm-r']);
+});
+
+test('approvals raised elsewhere show here; answered elsewhere, they clear here, live or after a gap', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-x'));
+  c.frame('message.start', {}, st('adm-x'));
+  c.frame('approval.request', { kind: 'approval', prompt_id: 'p-1', execution_generation: 6, command: 'make deploy', choices: ['once', 'deny'] }, st('adm-x'));
+  const card = c.find('m-adm-x').approval;
+  assert.deepEqual([card.runId, card.requestId, card.generation, card.detail], ['adm-x', 'p-1', 6, 'make deploy']);
+  assert.deepEqual(c.effects.filter(e => e.type === 'approval').map(e => e.turnId), ['m-adm-x']);
+  c.frame('approval.settled', { prompt_id: 'p-1', execution_generation: 6 }, st('adm-x')); // answered on Desktop
+  assert.equal(c.find('m-adm-x').approval, undefined);
+  assert.ok(c.effects.some(e => e.type === 'settled' && e.requestId === 'p-1'), 'a leftover notification is dismissed');
+  // While the phone was away: p-2 was asked and answered, p-3 asked. Only p-3 shows.
+  c.frame('approval.request', { kind: 'approval', prompt_id: 'p-2', execution_generation: 6, command: 'y' }, st('adm-x'));
+  c.attach({ pending: [c.row('adm-x')], prompts: [{ kind: 'clarify', prompt_id: 'p-3', execution_generation: 6, question: 'Which?', choices: ['a'] }] }, { gap: true });
+  const shown = c.turns().filter(t => t.runId === 'adm-x' && t.approval).map(t => t.approval.requestId);
+  assert.deepEqual(shown, ['p-3']);
+  assert.equal(c.find('m-adm-x').status, 'streaming');
+});
+
+test('a queued own turn (no generation yet) never takes another turn\'s open prompts', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-q', status: 'queued' } });
+  c.attach({ pending: [c.row('adm-desk'), c.row('adm-q', { input_id: 'k1', status: 'queued', execution_generation: undefined })],
+    prompts: [{ kind: 'approval', prompt_id: 'p-desk', execution_generation: 6, command: 'x' }] }, { gap: true });
+  assert.equal(c.find('a1').approval, undefined);
+});
+
+test('a retried send (same key) that lands on the admission Hermes holds shows the approval it is waiting on', () => {
+  const c = chat([...history]);
+  c.attach({ pending: [], prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] }, { fresh: true });
+  mine(c, 'a1', 'k12', 'deploy');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-k12', status: 'started', execution_generation: 5 } });
+  assert.equal(c.find('a1').approval.requestId, 'p-9');
+  assert.equal(c.find('a1').approval.runId, 'adm-k12');
+});
+
+test('compaction moves the segment: the attach takes the new tip and, without a replay, reloads history', () => {
+  const c = chat([...history]);
+  c.attach({ session_id: 'root' }, { fresh: true });
+  c.info(c.row('adm-c'));
+  c.frame('message.start', {}, st('adm-c'));
+  c.attach({ session_id: 'tip-2', pending: [c.row('adm-c')] }, { gap: true });
+  assert.equal(c.state.sync.tip, 'tip-2');
+  assert.ok(c.effects.some(e => e.type === 'loadHistory'));
+  assert.equal(c.find('m-adm-c').status, 'streaming');
+});
+
+test('Stop and Steer target the turn\'s own generation: from its receipt, its row or its frames', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.info(c.row('adm-d', { execution_generation: 9 }));
+  c.frame('message.start', {}, st('adm-e', 11));
+  assert.equal(generationOf(c.state.sync, 'adm-p'), 5);
+  assert.equal(generationOf(c.state.sync, 'adm-d'), 9);
+  assert.equal(generationOf(c.state.sync, 'adm-e'), 11);
+  assert.equal(generationOf(c.state.sync, 'adm-unknown'), undefined, 'unknown: the connection asks the receipt');
+  assert.deepEqual(ownRunning(c.state), ['adm-p']);
+});
+
+test('a lost connection fails only the phone\'s own turns, as connection_lost (Retry reuses the key)', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.info(c.row('adm-d')); c.frame('message.start', {}, st('adm-d'));
+  c.on({ type: 'status', status: 'reconnecting' });
+  c.on({ type: 'lost', error: "Couldn't reach Hermes" });
+  assert.deepEqual([c.find('a1').status, c.find('a1').errorCode], ['failed', 'connection_lost']);
+  assert.equal(c.find('m-adm-d').status, 'streaming');
+  assert.equal(c.state.busy, false);
+});
+
+test('a refusal ends every running reply and leaves one note', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.info(c.row('adm-d')); c.frame('message.start', {}, st('adm-d'));
+  c.on({ type: 'refused', reason: 'not_bot_chat', message: 'gone' });
+  assert.equal(c.find('a1').errorCode, 'not_bot_chat');
+  assert.equal(c.find('m-adm-d').status, 'completed');
+  assert.match(c.turns().at(-1).error, /Live updates stopped: gone/);
+  assert.equal(c.turns().at(-1).local, true);
+});
+
+test('lagging history: a reload that doesn\'t have a just-finished reply yet keeps it, and the next one replaces it once', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-1', { text: 'first' }));
+  c.frame('message.start', {}, st('adm-1'));
+  c.frame('message.complete', { text: 'one', status: 'complete' }, st('adm-1'));
+  mine(c, 'a2', 'k2', 'second');
+  c.on({ type: 'admitted', turnId: 'a2', receipt: { admission_id: 'adm-2', status: 'started', execution_generation: 7 } });
+  c.frame('message.complete', { text: 'two', status: 'complete' }, st('adm-2', 7));
+  const lagging = [...history];
+  c.on({ type: 'history', turns: lagging });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-1', 'm-adm-1', 'u-a2', 'a2'], 'nothing the phone saw finish is dropped');
+  const half = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'one', steps: [], status: 'completed' }];
+  c.on({ type: 'history', turns: half });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'u-a2', 'a2']);
+  const full = [...half, { id: 'h5', role: 'user', text: 'second' }, { id: 'h6', role: 'assistant', text: 'two', steps: [], status: 'completed' }];
+  c.on({ type: 'history', turns: full });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+  c.on({ type: 'history', turns: full });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], 'stable');
+});
+
+test('a finished reply stored with other text gives way once history answers its prompt', () => {
+  const shown = [...history, { id: 'mu-adm-1', role: 'user', text: 'first', mirrorOf: 'adm-1' }, { id: 'm-adm-1', role: 'assistant', text: 'half', steps: [], status: 'completed', runId: 'adm-1', mirrored: true, prompt: 'first' }];
+  const reloaded = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'whole reply', steps: [], status: 'completed' }];
+  assert.deepEqual(mergeHistory(reloaded, shown).map(t => t.id), ['h1', 'h2', 'h3', 'h4']);
+  // An older, already shown "first" doesn't count: history must answer the prompt after what the chat had.
+  const repeat = [...reloaded, { id: 'mu-adm-2', role: 'user', text: 'first', mirrorOf: 'adm-2' }, { id: 'm-adm-2', role: 'assistant', text: 'again', steps: [], status: 'completed', runId: 'adm-2', mirrored: true, prompt: 'first' }];
+  assert.deepEqual(mergeHistory(reloaded, repeat).map(t => t.id), ['h1', 'h2', 'h3', 'h4', 'mu-adm-2', 'm-adm-2']);
+});
+
+test('a history reload keeps phone-only notes, failed and cancelled replies, and a failed unstored turn\'s own message', () => {
+  const local = { id: 'a-local', role: 'assistant', text: 'model: x', steps: [], status: 'completed', local: true };
+  const failed = { id: 'm-adm-f', role: 'assistant', text: '', steps: [], status: 'failed', error: 'boom', runId: 'adm-f', mirrored: true };
+  const shown = [...history, { id: 'mu-adm-f', role: 'user', text: 'try', mirrorOf: 'adm-f' }, failed, local];
+  assert.deepEqual(mergeHistory([...history, { id: 'h3', role: 'user', text: 'try' }], shown).map(x => x.id), ['h1', 'h2', 'h3', 'm-adm-f', 'a-local']);
+  const mineU = { id: 'u9', role: 'user', text: 'look', imageCount: 1 };
+  const mineA = { id: 'a9', role: 'assistant', text: '', steps: [], status: 'failed', errorCode: 'attachments_unsupported', prompt: 'look' };
+  assert.deepEqual(mergeHistory(history, [...history, mineU, mineA]).map(x => x.id), ['h1', 'h2', 'u9', 'a9']);
+  // Shown before a stored turn: it goes back before it.
+  const note = { id: 'n1', role: 'assistant', text: 'cmd', steps: [], status: 'completed', local: true };
+  assert.deepEqual(mergeHistory(history, [history[0], note, history[1]]).map(x => x.id), ['h1', 'n1', 'h2']);
+});
+
+test('the label names the surface the way the CLI does', () => {
+  assert.equal(mirrorLabel({ kind: 'desktop' }), 'Desktop');
+  assert.equal(mirrorLabel({ kind: 'webapp' }), 'Webapp');
+  assert.equal(mirrorLabel({ kind: 'tui', name: 'hermes' }), 'TUI');
+  assert.equal(mirrorLabel({ name: 'hermes-cli' }), 'hermes-cli');
+  assert.equal(mirrorLabel(null), 'another device');
+});
+
+test('history rows keep their transcript id, scoped to their chat, so a reload maps each message to the same turn', async () => {
+  execSync('./node_modules/.bin/esbuild src/history-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/history-turns.mjs --log-level=error');
+  const { loadTurns } = await import('../node_modules/.cache/poc-shared-chat/history-turns.mjs');
+  const raw = { messages: [{ id: 41, role: 'user', content: 'same', timestamp: 1 }, { id: 42, role: 'assistant', content: 'same', timestamp: 2 }] };
+  assert.deepEqual(loadTurns(raw).turns.map(t => t.id), ['h41', 'h42']);
+  assert.deepEqual(loadTurns(raw).turns.map(t => t.id), loadTurns(raw).turns.map(t => t.id));
+  const a = loadTurns(raw, [], 'bot-a').turns[0].id, b = loadTurns(raw, [], 'bot-b').turns[0].id;
+  assert.notEqual(a, b, 'the same row id in two profiles never collides (reactions key on it)');
+  assert.equal(a, loadTurns(raw, [], 'bot-a').turns[0].id, 'still stable across reloads');
+  // A named row never borrows a shown turn's id by its text (an old "same" is not the phone's new "same").
+  const shown = [{ id: 'u-new', role: 'user', text: 'same' }];
+  assert.deepEqual(loadTurns({ messages: [raw.messages[0]] }, shown, 'bot-a').turns.map(t => t.id), ['hbot-a:41']);
+  assert.deepEqual(loadTurns({ messages: [{ role: 'user', content: 'same' }] }, shown).turns.map(t => t.id), ['u-new'], 'an unnamed row still does');
+});
+
+test("a reply's stream never spills into another run's reply opened after it, and a mirrored reply's segments stay mirrored", async () => {
+  execSync('./node_modules/.bin/esbuild src/chat-model.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/chat-model.mjs --log-level=error');
+  const { applyStream } = await import('../node_modules/.cache/poc-shared-chat/chat-model.mjs');
+  let n = 0; const fresh = () => `y${n++}`;
+  const phone = { id: 'a1', role: 'assistant', text: 'mine', steps: [], status: 'streaming', runId: 'adm-p' };
+  const mirrored = { id: 'm-adm-x', role: 'assistant', text: '', steps: [], status: 'streaming', runId: 'adm-x', mirrored: true };
+  const out = applyStream([phone, mirrored], 'a1', [{ type: 'delta', text: '!' }, { type: 'done', status: 'completed' }], fresh);
+  assert.deepEqual(out.map(t => [t.text, t.status]), [['mine!', 'completed'], ['', 'streaming']]);
+  const split = applyStream([{ ...mirrored, text: 'note' }], 'm-adm-x', [{ type: 'tool', phase: 'started', tool: 't' }], fresh);
+  assert.deepEqual(split.map(t => t.mirrored), [true, true]);
+});

@@ -14,7 +14,8 @@ import {
 import { BridgeClient, BridgeError } from "./bridge";
 import { bridgeTarget, type HermesConfig } from "./config";
 import { HermesClient, HermesError, type ChatClient } from "./hermes";
-import { deferredChat, GatewayChatClient, type MirrorEvent, type MirrorHandle, type SocketFactory } from "./gateway-chat";
+import { deferredChat, GatewayChatClient, type SharedChatOptions, type SocketFactory } from "./gateway-chat";
+import { BotChatConnection, type BotChatHandle, type BotChatHost } from "./bot-chat-connection";
 import { saveLook, withLook } from "./appearance";
 import * as Store from "./secure";
 
@@ -66,8 +67,10 @@ export class LiveBackend implements Backend {
       // (Hermes resolves it to the tip on resume), a cached segment id goes stale.
       p = bridge.botChat(b.profile).then((r) => r.id || r.session_id, (e) => {
         if (e instanceof BridgeError && e.status === 404 && (e.code === "not_found" || e.code === "shared_chat_disabled")) return null;
-        // A profile outside the bridge's mobile scope (the built-in default bot, say) has no shared chat.
-        if (e instanceof BridgeError && e.status === 403 && e.code === "profile_denied") return null;
+        // A profile the bridge's mobile scope doesn't allow: say so. Chatting through the API server instead
+        // would quietly start a separate conversation that Desktop and the Webapp don't show.
+        if (e instanceof BridgeError && e.status === 403 && e.code === "profile_denied")
+          throw Object.assign(new Error(`The bridge doesn't allow the "${b.profile}" profile, so this bot's shared Bot Chat can't be opened from the phone. Add the profile to the bridge's allowed profiles (mobile scope), or chat with this bot on Hermes Desktop.`), { status: 403, code: "profile_denied" });
         throw e;
       });
       this.shared.set(b.profile, p);
@@ -83,14 +86,17 @@ export class LiveBackend implements Backend {
     if (!id) throw Object.assign(new Error("The bridge no longer relays the shared Bot Chat."), { status: 404, code: "shared_chat_disabled" });
     return id;
   }
-  private gatewayChat(b: Bot): GatewayChatClient {
+  private sharedOptions(b: Bot): SharedChatOptions {
     const t = bridgeTarget(this.cfg)!;
-    return new GatewayChatClient({ bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory,
-      cfClientId: this.cfg.cfClientId, cfClientSecret: this.cfg.cfClientSecret, resolve: () => this.refreshSharedChat(b) });
+    return { bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory,
+      cfClientId: this.cfg.cfClientId, cfClientSecret: this.cfg.cfClientSecret, resolve: () => this.refreshSharedChat(b) };
   }
-  async watchBotChat(b: Bot, onEvent: (e: MirrorEvent) => void): Promise<MirrorHandle | null> {
-    const sid = await this.sharedChat(b).catch(() => null);
-    return sid ? this.gatewayChat(b).watch(sid, onEvent) : null;
+  private gatewayChat(b: Bot): GatewayChatClient { return new GatewayChatClient(this.sharedOptions(b)); }
+  /** The open Bot Chat's one gateway connection (sending and mirroring); null when the bot's chat isn't
+   *  the shared Bot Chat. Rejects when the lookup fails (no Bot Chat, gateway down, profile not allowed). */
+  async openBotChat(b: Bot, host: BotChatHost): Promise<BotChatHandle | null> {
+    const sid = await this.sharedChat(b);
+    return sid ? new BotChatConnection(this.sharedOptions(b), sid, host).start() : null;
   }
   supports(f: BridgeFeature) { return this.bridge !== null && BRIDGE_FEATURES.includes(f); }
   notice() { return this.problem; }

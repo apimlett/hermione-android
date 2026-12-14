@@ -1,6 +1,6 @@
-// App-state wiring of the shared Bot Chat mirror (src/app-state.tsx): mirror events reach the chat,
-// a history reload the mirror asks for while the phone's own turn runs waits for that turn (finished or
-// failed), and a final refusal leaves a note. Real mirror-turns/history-turns; React and the backend faked.
+// App-state wiring of the shared Bot Chat (src/app-state.tsx): one connection per open chat (opened on
+// setActive, kept while the phone's own turn runs, closed after), sends and controls on it, its events
+// through the real chat-sync reducer, history merged by id. React and the backend are faked.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
@@ -17,22 +17,33 @@ function load(path, mocks = {}) {
   }, module, module.exports);
   return module.exports;
 }
-execSync('./node_modules/.bin/esbuild src/mirror-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/app-mirror-turns.mjs --log-level=error');
+// Fixed command strings (no input): bundle the TypeScript sources for node.
+execSync('./node_modules/.bin/esbuild src/chat-sync.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/app-chat-sync.mjs --log-level=error');
 execSync('./node_modules/.bin/esbuild src/history-turns.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/app-history-turns.mjs --log-level=error');
-const mirrorTurns = await import('../node_modules/.cache/poc-shared-chat/app-mirror-turns.mjs');
+const chatSync = await import('../node_modules/.cache/poc-shared-chat/app-chat-sync.mjs');
 const historyTurns = await import('../node_modules/.cache/poc-shared-chat/app-history-turns.mjs');
 const model = load('src/chat-model.ts');
 const pause = (ms = 10) => new Promise(r => setTimeout(r, ms));
 const bot = { id: 'b1', profile: 'p1', name: 'B' };
+const row = (adm, text = 'from desktop') => ({ admission_id: adm, input_id: `desk-${adm}`, text, status: 'started', execution_generation: 6, client: { kind: 'desktop' } });
+const frame = (type, payload, adm, seq) => ({ type: 'frame', ev: { type, session_id: 's1', payload, admission_id: adm, execution_generation: 6, seq } });
 
-function app({ botChatSession = async () => 's1', streamTurn } = {}) {
-  let chats = {}, stateIndex = 0, mirror, gate = null;
-  const messages = [];
+function app({ openBotChat, history = [{ id: 1, role: 'user', content: 'from desktop', timestamp: 1 }, { id: 2, role: 'assistant', content: 'stored', timestamp: 2 }] } = {}) {
+  let chats = {}, stateIndex = 0, gate = null;
+  const messages = [], handles = [], hosts = [], streamed = [];
   const client = {
-    streamTurn: streamTurn ?? (() => () => {}),
-    messages: async (sid) => { messages.push(sid); if (gate) { const g = gate; gate = null; await g; } return { messages: [{ id: 1, role: 'user', content: 'from desktop', timestamp: 1 }, { id: 2, role: 'assistant', content: 'stored', timestamp: 2 }] }; },
+    streamTurn: (...a) => { streamed.push(a); return () => {}; },
+    messages: async (sid) => { messages.push(sid); if (gate) { const g = gate; gate = null; await g; } return { messages: typeof history === 'function' ? history() : history }; },
   };
-  const backend = { chat: () => client, botChatSession, watchBotChat: async (b, cb) => { mirror = cb; return { close() {}, pause() {}, resume() {} }; } };
+  const handle = () => {
+    const h = { calls: [], closed: false };
+    for (const m of ['send', 'approve', 'clarify', 'stop', 'steer', 'background']) h[m] = (...a) => { h.calls.push([m, ...a]); return Promise.resolve({}); };
+    h.send = (...a) => { h.calls.push(['send', ...a]); };
+    h.close = () => { h.closed = true; };
+    return h;
+  };
+  const backend = { chat: () => client, botChatSession: async () => 's1',
+    openBotChat: openBotChat ?? (async (b, host) => { hosts.push(host); const h = handle(); handles.push(h); return h; }) };
   const noop = () => {};
   const hooks = { live: { get: () => ({ chats }) }, EMPTY: { turns: [], busy: false },
     setChats: f => { chats = f(chats); }, setPreview: noop, setUnread: noop, setHappy: noop, setReactions: noop,
@@ -44,66 +55,142 @@ function app({ botChatSession = async () => 's1', streamTurn } = {}) {
   const module = load('src/app-state.tsx', {
     react: { useState: initial => [Object.hasOwn(states, stateIndex) ? states[stateIndex++] : (stateIndex++, initial), noop], useRef: v => ({ current: v }), useCallback: f => f, useMemo: f => f(), useEffect: noop },
     'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-native': { AppState: {} },
-    './backend': {}, './chat-tools': { buildInput: x => x }, './notify': { notifyApproval: noop, dismissApproval: noop, notifyDone: noop }, './chat-model': model,
-    './run-stream': { newRunKey: () => 'key' }, './ui/haptics': {}, './config': {},
+    './backend': {}, './chat-tools': { buildInput: x => x, runningTurn: t => [...t].reverse().find(x => x.role === 'assistant' && x.status === 'streaming'), canSteer: t => !!t?.runId }, './notify': { notifyApproval: noop, dismissApproval: noop, notifyDone: noop }, './chat-model': model,
+    './run-stream': { newRunKey: () => 'key' }, './ui/haptics': { doneHaptic: noop }, './config': {},
     './demo-backend': { DemoBackend: class {} }, './live-backend': { LiveBackend: class { constructor() { return backend; } } },
-    './secure': {}, './notices': {}, './history-turns': historyTurns, './mirror-turns': mirrorTurns, './files': {}, './slash': {}, './app-state-hooks': hooks,
+    './secure': {}, './notices': {}, './history-turns': historyTurns, './chat-sync': chatSync, './files': {}, './slash': {}, './app-state-hooks': hooks,
   });
   const ctx = module.AppProvider({ children: null }).props.value;
-  return { ctx, chats: () => chats, mirror: (e) => mirror(e), messages, gateMessages: (g) => { gate = g; } };
+  return { ctx, chats: () => chats, emit: (ev) => hosts.at(-1).dispatch(ev), handles, hosts, messages, streamed, gateMessages: (g) => { gate = g; } };
 }
 
-test('mirror events from another surface show as a labelled prompt and a streaming reply', async () => {
+test('opening the chat opens its one connection; another surface\'s turn shows through the reducer', async () => {
   const a = app();
   a.ctx.setActive(bot.id);
   await pause();
-  a.mirror({ type: 'turn', admissionId: 'adm-d', text: 'hello', client: { kind: 'desktop' }, inFlight: false });
-  a.mirror({ type: 'actions', admissionId: 'adm-d', actions: [{ type: 'delta', text: 'Hi' }] });
-  const turns = a.chats().b1.turns;
-  assert.deepEqual(turns.map(t => [t.id, t.role, t.via ?? t.text]), [['mu-adm-d', 'user', 'Desktop'], ['m-adm-d', 'assistant', 'Hi']]);
+  assert.equal(a.handles.length, 1);
+  a.emit({ type: 'attached', snapshot: { session_id: 's1', pending: [] }, fresh: true, gap: false });
+  a.emit(frame('session.info', { pending: [row('adm-d', 'hello')] }, undefined, 1));
+  a.emit(frame('message.start', {}, 'adm-d', 2));
+  a.emit(frame('message.delta', { text: 'Hi' }, 'adm-d', 3));
+  assert.deepEqual(a.chats().b1.turns.map(t => [t.id, t.role, t.via ?? t.text]), [['mu-adm-d', 'user', 'Desktop'], ['m-adm-d', 'assistant', 'Hi']]);
+  assert.equal(a.chats().b1.busy, false);
 });
 
-test('a reload the mirror asks for during the phone\'s own turn runs after that turn fails', async () => {
-  let reject;
-  let calls = 0;
-  const a = app({ botChatSession: () => (calls++ ? Promise.resolve('s1') : new Promise((_, r) => { reject = r; })) });
+test('the phone\'s send goes over the chat\'s connection, never a stream of its own', async () => {
+  const a = app();
   a.ctx.setActive(bot.id);
   await pause();
-  const sent = a.ctx.send(bot, 'mine');
-  await pause();
+  await a.ctx.send(bot, 'mine');
+  const h = a.handles[0];
+  const send = h.calls.find(c => c[0] === 'send');
+  const reply = a.chats().b1.turns.find(t => t.role === 'assistant');
+  assert.deepEqual(send.slice(1), [reply.id, 'mine', 'key']);
+  assert.equal(a.streamed.length, 0);
   assert.equal(a.chats().b1.busy, true);
-  a.mirror({ type: 'resync' });
-  await pause();
-  assert.equal(a.messages.length, 0, 'deferred while the phone\'s turn runs');
-  reject(new Error('lookup failed'));
-  await sent.catch(() => {});
-  await pause(20);
-  assert.equal(a.messages.length, 1, 'the deferred reload ran after the failure');
-  assert.ok(a.chats().b1.turns.some(t => t.text === 'stored'));
+  a.emit({ type: 'submit', turnId: reply.id, key: 'key' });
+  a.emit({ type: 'admitted', turnId: reply.id, receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  a.emit({ type: 'frame', ev: { type: 'message.complete', session_id: 's1', payload: { text: 'done', status: 'complete' }, admission_id: 'adm-p', execution_generation: 5, seq: 9 } });
+  assert.equal(a.chats().b1.turns.at(-1).text, 'done');
+  assert.equal(a.chats().b1.busy, false);
 });
 
-test('a reload that returns after the chat changed is not applied over it; it reads history again', async () => {
+test('leaving the chat closes its connection, unless the phone\'s own turn still runs: then it closes after', async () => {
   const a = app();
   a.ctx.setActive(bot.id);
   await pause();
-  a.mirror({ type: 'turn', admissionId: 'adm-d', text: 'hello', client: { kind: 'desktop' }, inFlight: false });
-  let release; const gate = new Promise(r => { release = r; });
-  a.gateMessages(gate);
-  a.mirror({ type: 'resync' });
+  a.ctx.setActive(null);
+  assert.equal(a.handles[0].closed, true);
+  a.ctx.setActive(bot.id);
   await pause();
-  a.mirror({ type: 'actions', admissionId: 'adm-d', actions: [{ type: 'final', text: 'fresh reply' }, { type: 'done', status: 'completed' }] });
+  await a.ctx.send(bot, 'mine');
+  const reply = a.chats().b1.turns.find(t => t.role === 'assistant');
+  a.emit({ type: 'submit', turnId: reply.id, key: 'key' });
+  a.emit({ type: 'admitted', turnId: reply.id, receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  a.ctx.setActive(null);
+  assert.equal(a.handles[1].closed, false, 'kept for the running turn');
+  a.emit({ type: 'frame', ev: { type: 'message.complete', session_id: 's1', payload: { text: 'done', status: 'complete' }, admission_id: 'adm-p', execution_generation: 5, seq: 9 } });
+  await pause();
+  assert.equal(a.handles[1].closed, true);
+});
+
+test('answers, Stop and Steer go over the connection, which is held open for them', async () => {
+  const a = app();
+  a.ctx.setActive(bot.id);
+  await pause();
+  a.emit(frame('session.info', { pending: [row('adm-d')] }, undefined, 1));
+  a.emit(frame('message.start', {}, 'adm-d', 2));
+  a.emit(frame('approval.request', { kind: 'approval', prompt_id: 'p-1', execution_generation: 6, command: 'x', choices: ['once', 'deny'] }, 'adm-d', 3));
+  await a.ctx.approve(bot, 'm-adm-d', 'once');
+  await a.ctx.steer(bot, 'more');
+  await a.ctx.stop(bot);
+  assert.deepEqual(a.handles[0].calls.filter(c => c[0] !== 'background').map(c => c.slice(0, 2)), [['approve', 'adm-d'], ['steer', 'adm-d'], ['stop', 'adm-d']]);
+});
+
+test('a history reload during the phone\'s own turn merges by id: the running turn stays, nothing waits', async () => {
+  const a = app();
+  a.ctx.setActive(bot.id);
+  await pause();
+  await a.ctx.send(bot, 'mine');
+  const reply = a.chats().b1.turns.find(t => t.role === 'assistant');
+  a.emit({ type: 'submit', turnId: reply.id, key: 'key' });
+  a.emit({ type: 'attached', snapshot: { session_id: 's1', pending: [] }, fresh: false, gap: true }); // asks for history
+  await pause(20);
+  assert.equal(a.messages.length, 1);
+  assert.deepEqual(a.chats().b1.turns.map(t => t.id).slice(0, 2), ['hb1:1', 'hb1:2']);
+  assert.ok(a.chats().b1.turns.some(t => t.id === reply.id && t.status === 'streaming'));
+  assert.equal(a.chats().b1.busy, true);
+});
+
+test('a history read that comes back after a mirrored reply finished keeps that reply (lagging history)', async () => {
+  const a = app({ history: [] });
+  a.ctx.setActive(bot.id);
+  await pause();
+  a.emit(frame('session.info', { pending: [row('adm-d', 'q')] }, undefined, 1));
+  a.emit(frame('message.start', {}, 'adm-d', 2));
+  let release; a.gateMessages(new Promise(r => { release = r; }));
+  a.emit({ type: 'attached', snapshot: { session_id: 's1', pending: [row('adm-d', 'q')] }, fresh: false, gap: true });
+  await pause();
+  a.emit(frame('message.complete', { text: 'fresh reply', status: 'complete' }, 'adm-d', 3));
   release();
-  await pause(30);
-  assert.ok(a.messages.length >= 2, 'read again after the stale result');
+  await pause(20);
+  const kept = a.chats().b1.turns.find(t => t.id === 'm-adm-d');
+  assert.equal(kept?.text, 'fresh reply');
+  assert.equal(kept.status, 'completed');
 });
 
 test('a final refusal leaves a note, and a later reload keeps it', async () => {
   const a = app();
   a.ctx.setActive(bot.id);
   await pause();
-  a.mirror({ type: 'refused', reason: 'not_bot_chat', message: 'gone' });
+  a.emit({ type: 'refused', reason: 'not_bot_chat', message: 'gone' });
   const note = a.chats().b1.turns.at(-1);
   assert.match(note.error, /Live updates stopped: gone/);
-  const merged = mirrorTurns.mergeHistory([], a.chats().b1.turns);
-  assert.ok(merged.some(t => t.id === note.id));
+  await a.ctx.syncChat(bot);
+  assert.ok(a.chats().b1.turns.some(t => t.id === note.id));
+  // Reopening the chat tries once more: a new connection, not the refused one.
+  a.handles[0].closed = true;
+  a.ctx.setActive(null); a.ctx.setActive(bot.id);
+  await pause();
+  assert.equal(a.handles.length, 2);
+});
+
+test('a Bot Chat the phone can\'t open (profile outside the bridge scope) fails the send with the reason, nothing else', async () => {
+  const err = Object.assign(new Error('The bridge doesn\'t allow the "p1" profile'), { status: 403, code: 'profile_denied' });
+  const a = app({ openBotChat: async () => { throw err; } });
+  await a.ctx.send(bot, 'hello');
+  const reply = a.chats().b1.turns.find(t => t.role === 'assistant');
+  assert.equal(reply.status, 'failed');
+  assert.match(reply.error, /doesn't allow the "p1" profile/);
+  assert.equal(reply.errorCode, 'profile_denied');
+  assert.equal(a.streamed.length, 0, 'no API-server turn instead');
+  assert.equal(a.chats().b1.busy, false);
+});
+
+test('an API-server chat (no shared Bot Chat) still streams its turn as before', async () => {
+  const a = app({ openBotChat: async () => null });
+  a.ctx.setActive(bot.id);
+  await pause();
+  await a.ctx.send(bot, 'hello');
+  assert.equal(a.streamed.length, 1);
 });

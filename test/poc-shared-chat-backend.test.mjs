@@ -53,13 +53,12 @@ test('chat(b) obtained before the mode is known still goes to the shared chat', 
   assert.equal(history.messages[0].content, 'from desktop');
 });
 
-test('a turn opens the relay socket for this profile', async () => {
+test('the chat\'s connection opens the relay socket for this profile', async () => {
   const opened = [];
   const be = backend({ socketFactory: (url, protocols, headers) => { opened.push({ url, protocols, auth: headers.Authorization }); const s = { readyState: 0, send() {}, close() {} }; queueMicrotask(() => s.onclose?.({ code: 1006 })); return s; } });
-  const sid = await be.botChatSession(bot);
-  const actions = [];
-  be.chat(bot).streamTurn(sid, 'hi', a => actions.push(a), { key: 'k' });
+  const h = await be.openBotChat(bot, { dispatch() {}, chat: () => undefined });
   await new Promise(r => setTimeout(r, 30));
+  h.close();
   assert.equal(opened[0].url, 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
   assert.equal(opened[0].auth, `Bearer ${'bridge-key-' + 'b'.repeat(30)}`);
 });
@@ -99,12 +98,13 @@ test('after a compaction the Bot Chat\'s current segment is refused too (Topics 
   assert.ok(!calls.some(c => c.startsWith('PATCH')), 'no PATCH reached the server');
 });
 
-test('a profile outside the bridge scope (403 profile_denied) chats through the API server, not an error', async () => {
+test('a profile outside the bridge scope (403 profile_denied) is a clear error, never a separate API-server chat', async () => {
   mode = 'denied';
   const be = backend();
-  const sid = await be.botChatSession(bot);
-  assert.notEqual(sid, BOT_ID);
-  assert.ok(calls.some(c => c.startsWith('GET /p/mobile-demo/api/sessions')), 'the API server session path was used');
+  await assert.rejects(be.botChatSession(bot), (e) => e.code === 'profile_denied' && /bridge doesn't allow the "mobile-demo" profile/.test(e.message) && /allowed profiles/.test(e.message));
+  await assert.rejects(be.openBotChat(bot, { dispatch() {}, chat: () => undefined }), /allowed profiles/);
+  await assert.rejects(be.chat(bot).messages('x'), /allowed profiles/);
+  assert.ok(!calls.some(c => c.includes('/api/sessions')), calls.join('\n'));
 });
 
 test('the cached Bot Chat id is its stable root; one the relay refuses is dropped and looked up again', async () => {
@@ -128,7 +128,7 @@ test('the cached Bot Chat id is its stable root; one the relay refuses is droppe
   assert.equal(await be.botChatSession(bot), BOT_ID, 'the root, not the current segment');
   root = REPLACED; // the Bot Chat was replaced on the server: the cached id is stale
   const events = [];
-  const h = await be.watchBotChat(bot, (e) => events.push(e));
+  const h = await be.openBotChat(bot, { dispatch: (e) => events.push(e), chat: () => undefined });
   await new Promise(r => setTimeout(r, 40));
   assert.deepEqual(resumes, [BOT_ID, REPLACED]);
   assert.equal(await be.botChatSession(bot), REPLACED, 'the cache holds the fresh id');
@@ -136,15 +136,16 @@ test('the cached Bot Chat id is its stable root; one the relay refuses is droppe
   h.close();
 });
 
-test('the live mirror is offered only for the shared chat', async () => {
+test('the Bot Chat connection is offered only for the shared chat', async () => {
   const opened = [];
   const factory = (url) => { opened.push(url); const s = { readyState: 0, send() {}, close() {} }; return s; };
   const be = backend({ socketFactory: factory });
-  const h = await be.watchBotChat(bot, () => {});
+  const host = { dispatch() {}, chat: () => undefined };
+  const h = await be.openBotChat(bot, host);
   assert.ok(h);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(opened[0], 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
   h.close();
   mode = 'off';
-  assert.equal(await backend().watchBotChat(bot, () => {}), null);
+  assert.equal(await backend().openBotChat(bot, host), null);
 });

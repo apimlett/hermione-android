@@ -1,360 +1,274 @@
-// The shared Bot Chat on the phone: chat goes to the profile's canonical "Bot Chat" over Hermes's
-// gateway WebSocket (hermes-gateway-v1), relayed by hermes-bridge, instead of /v1/runs on a separate
-// api_server session. Fake sockets only: client behaviour, not live Hermes verification.
+// The shared Bot Chat on the phone: chat goes to the profile's canonical "Bot Chat" over Hermes's gateway
+// WebSocket (hermes-gateway-v1), relayed by hermes-bridge, instead of /v1/runs on a separate api_server
+// session. The phone's own turns: they go over the open chat's one connection (bot-chat-connection.ts) and
+// the chat-sync reducer shows them. Fake sockets only: client behaviour, not live Hermes verification.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execSync } from 'node:child_process';
-execSync('./node_modules/.bin/esbuild src/gateway-chat.ts --bundle --format=esm --platform=node --alias:expo/fetch=./test/fetch-shim.mjs --outfile=node_modules/.cache/poc-shared-chat/gateway-chat.mjs --log-level=error');
-const { GatewayChatClient, gatewayActions, botChatSocketUrl, attachBotChat } = await import('../node_modules/.cache/poc-shared-chat/gateway-chat.mjs');
-const pause = (ms = 15) => new Promise(r => setTimeout(r, ms));
-const BOT = 'local-botchat-1';
-const KEY = 'bridge-key-' + 'z'.repeat(32);
-
-/** A scripted gateway behind fake sockets. `answer(method, params, conn)` returns a result, or
- *  {error: reason}; `conn.emit(type, payload, stamp)` pushes an event frame. */
-function fakeGateway(answer) {
-  const sockets = [], sent = [];
-  let seq = 0;
-  class FakeSocket {
-    constructor(url, protocols, headers) {
-      Object.assign(this, { url, protocols, headers, readyState: 0 });
-      sockets.push(this);
-      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
-    }
-    send(data) {
-      const frame = JSON.parse(data);
-      sent.push({ socket: sockets.indexOf(this), ...frame });
-      const conn = { socket: this, emit: (type, payload, stamp = {}) => this.deliver({ jsonrpc: '2.0', method: 'event', params: { type, session_id: BOT, payload, replay_epoch: 'e1', seq: ++seq, ...stamp } }) };
-      queueMicrotask(async () => {
-        const out = await answer(frame.method, frame.params, conn);
-        if (this.readyState !== 1) return;
-        this.deliver(out && out.error === '__internal' ? { jsonrpc: '2.0', id: frame.id, error: { code: -32603, message: 'Internal error' } }
-          : out && out.error ? { jsonrpc: '2.0', id: frame.id, error: { code: 4001, message: out.error, data: { reason: out.error } } }
-          : { jsonrpc: '2.0', id: frame.id, result: out ?? {} });
-        conn.after?.();
-      });
-    }
-    deliver(frame) { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(frame) }); }
-    close() { if (this.readyState === 3) return; this.readyState = 3; queueMicrotask(() => this.onclose?.({ code: 1000 })); }
-    drop() { this.readyState = 3; this.onclose?.({ code: 1006 }); }
-  }
-  return { sockets, sent, factory: (url, protocols, headers) => new FakeSocket(url, protocols, headers), methods: () => sent.map(f => f.method), setSeq: v => { seq = v; } };
-}
-const snapshot = (extra = {}) => ({ session_id: BOT, stored_session_id: BOT, messages: [], running: false, replay_epoch: 'e1', last_sequence: 0,
-  subscription_id: 'sub', execution_generation: 4, pending: [], prompts: [], queue_held: false, info: {}, ...extra });
-const receipt = (key, extra = {}) => ({ admission_id: `adm-${key}`, ref: { profile_id: 'p', session_id: BOT }, sequence: 1, status: 'started', outcome: null, authority_epoch: 1, execution_generation: 5, ...extra });
-const stamp = key => ({ admission_id: `adm-${key}`, execution_generation: 5 });
-const client = (gw, extra = {}) => new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: gw.factory, backoff: [1, 1, 1], ...extra });
+import { gw, gateway, open, pause, receipt, stamp, down, BOT, KEY, TEXT_ONLY } from './bot-chat-harness.mjs';
+const { GatewayChatClient, gatewayActions, botChatSocketUrl, attachBotChat } = gw;
 
 test('the socket is the bridge relay for this profile, with the bridge key and the gateway protocol', () => {
   assert.equal(botChatSocketUrl('https://host.example.ts.net/bridge', 'mobile-demo'), 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
   assert.equal(botChatSocketUrl('http://127.0.0.1:9/', 'default'), 'ws://127.0.0.1:9/v1/profiles/default/bot-chat/socket');
 });
 
-test('a turn is a prompt.submit on the shared Bot Chat and streams back as the usual actions', async () => {
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot();
-    if (method === 'prompt.submit') {
-      conn.after = () => {
-        const s = stamp(params.submission_id);
-        conn.emit('message.start', {}, s);
-        conn.emit('message.delta', { text: 'Hel' }, s);
-        conn.emit('message.delta', { text: null }, s); // segment boundary: nothing to show
-        conn.emit('message.delta', { text: 'other turn' }, { admission_id: 'adm-desktop', execution_generation: 6 });
-        conn.emit('tool.start', { tool_id: 't', name: 'terminal', preview: 'ls' }, s);
-        conn.emit('tool.complete', { tool_id: 't', name: 'terminal', summary: 'done' }, s);
-        conn.emit('message.delta', { text: 'lo' }, s);
-        conn.emit('message.complete', { text: 'Hello', status: 'complete' }, s);
-      };
-      return receipt(params.submission_id);
-    }
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'hi there', a => actions.push(a), { key: 'k1' });
+test('a turn is a prompt.submit on the shared Bot Chat and streams back into the chat', async () => {
+  const g = gateway({ answer: (method, params, s) => {
+    if (method !== 'prompt.submit') return undefined;
+    s.after = () => {
+      const st = stamp(params.submission_id);
+      g.publish('message.start', {}, st);
+      g.publish('message.delta', { text: 'Hel' }, st);
+      g.publish('message.delta', { text: null }, st); // segment boundary: nothing to show
+      g.publish('message.delta', { text: 'other turn' }, { admission_id: 'adm-desktop', execution_generation: 6 }); // its start was never seen
+      g.publish('tool.start', { tool_id: 't', name: 'terminal', preview: 'ls' }, st);
+      g.publish('tool.complete', { tool_id: 't', name: 'terminal', summary: 'done' }, st);
+      g.publish('message.delta', { text: 'lo' }, st);
+      g.publish('message.complete', { text: 'Hello', status: 'complete' }, st);
+    };
+    return receipt(params.submission_id);
+  } });
+  const c = open(g);
+  await pause();
+  c.send('hi there', 'k1');
   await pause(40);
-  const s0 = gw.sockets[0];
+  const s0 = g.sockets[0];
   assert.equal(s0.url, 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
   assert.deepEqual(s0.protocols, ['hermes-gateway-v1']);
   assert.deepEqual(s0.headers, { Authorization: `Bearer ${KEY}`, Origin: 'android-app://hermione' });
-  const submit = gw.sent.find(f => f.method === 'prompt.submit');
-  assert.deepEqual(submit.params, { session_id: BOT, text: 'hi there', submission_id: 'k1' });
-  // omit_messages: the turn needs no transcript rows (history comes from the bridge), as the mirror does.
-  assert.deepEqual(gw.sent.find(f => f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
-  assert.deepEqual(actions.map(a => a.type), ['run', 'delta', 'tool', 'tool', 'delta', 'final', 'done']);
-  assert.equal(actions[0].runId, 'adm-k1');
-  assert.equal(actions.filter(a => a.type === 'delta').map(a => a.text).join(''), 'Hello');
-  assert.deepEqual(actions.at(-1), { type: 'done', status: 'completed' });
-  assert.equal(s0.readyState, 3, 'the socket closes once the turn is over');
+  assert.deepEqual(g.sent.find(f => f.method === 'prompt.submit').params, { session_id: BOT, text: 'hi there', submission_id: 'k1' });
+  // omit_messages: no transcript rows on the socket (history comes from the bridge).
+  assert.deepEqual(g.sent.find(f => f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
+  assert.equal(c.turn('a-k1').runId, 'adm-k1');
+  // The tool call seals the text before it as a note; the final text is the reply's last segment.
+  assert.deepEqual(c.reply('adm-k1').map(t => t.text), ['Hel', 'Hello']);
+  assert.ok(c.reply('adm-k1').every(t => t.status === 'completed'));
+  assert.equal(c.reply('adm-k1').flatMap(t => t.steps).length, 1);
+  assert.ok(!c.turns().some(t => t.mirrored), 'another turn\'s stray frame is not shown');
+  assert.equal(c.state.busy, false);
+  assert.equal(g.sockets.length, 1);
+  assert.equal(s0.readyState, 1, 'the chat\'s connection stays open after the turn (it also mirrors)');
+  c.conn.close();
 });
 
-test('approvals and clarifications arrive as canonical prompts and are answered on the same socket', async () => {
-  let respond;
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot();
-    if (method === 'prompt.submit') {
-      conn.after = () => conn.emit('approval.request', { kind: 'approval', prompt_id: 'p-1', execution_generation: 5, command: 'rm -rf build', description: '', choices: ['once', 'deny'] }, stamp('k2'));
-      return receipt('k2');
-    }
-    if (method === 'approval.respond') {
-      respond = params;
-      conn.after = () => {
-        conn.emit('approval.settled', { prompt_id: 'p-1', execution_generation: 5 }, stamp('k2'));
-        conn.emit('clarify.request', { kind: 'clarify', prompt_id: 'q-1', execution_generation: 5, question: 'Which folder?', choices: ['a', 'b'] }, stamp('k2'));
-      };
-      return { status: 'resolved', prompt_id: 'p-1' };
-    }
-    if (method === 'clarify.respond') {
-      respond = params;
-      conn.after = () => { conn.emit('clarify.settled', { prompt_id: 'q-1', execution_generation: 5 }, stamp('k2')); conn.emit('message.complete', { text: 'ok', status: 'complete' }, stamp('k2')); };
-      return { status: 'resolved', prompt_id: 'q-1' };
-    }
-    return {};
-  });
-  const c = client(gw), actions = [];
-  c.streamTurn(BOT, 'clean up', a => actions.push(a), { key: 'k2' });
+test('approvals and clarifications arrive as canonical prompts and are answered on the same connection', async () => {
+  const g = gateway({ answer: (method, params, s) => {
+    const st = stamp('k2');
+    if (method === 'prompt.submit') { s.after = () => { g.publish('message.start', {}, st); g.publish('approval.request', { kind: 'approval', prompt_id: 'p-1', execution_generation: 5, command: 'rm -rf build', description: '', choices: ['once', 'deny'] }, st); }; return receipt('k2'); }
+    if (method === 'approval.respond') { s.after = () => { g.publish('approval.settled', { prompt_id: 'p-1', execution_generation: 5 }, st); g.publish('clarify.request', { kind: 'clarify', prompt_id: 'q-1', execution_generation: 5, question: 'Which folder?', choices: ['a', 'b'] }, st); }; return { status: 'resolved' }; }
+    if (method === 'clarify.respond') { s.after = () => { g.publish('clarify.settled', { prompt_id: 'q-1', execution_generation: 5 }, st); g.publish('message.complete', { text: 'ok', status: 'complete' }, st); }; return { status: 'resolved' }; }
+  } });
+  const c = open(g);
+  c.send('clean up', 'k2');
+  await pause(40);
+  assert.deepEqual(c.turn('a-k2').approval, { runId: 'adm-k2', requestId: 'p-1', generation: 5, title: 'Approval needed', detail: 'rm -rf build', choices: ['once', 'deny'] });
+  await c.conn.approve('adm-k2', 'p-1', 5, 'once');
+  assert.deepEqual(g.sent.find(f => f.method === 'approval.respond').params, { session_id: BOT, execution_generation: 5, prompt_id: 'p-1', choice: 'once' });
+  await pause(20);
+  assert.ok(c.effects.some(e => e.type === 'settled' && e.requestId === 'p-1'));
+  assert.equal(c.reply('adm-k2').at(-1).approval.title, 'Which folder?');
+  await c.conn.clarify('adm-k2', 'q-1', 5, 'a');
+  assert.deepEqual(g.sent.find(f => f.method === 'clarify.respond').params, { session_id: BOT, execution_generation: 5, prompt_id: 'q-1', answer: 'a' });
+  await pause(20);
+  assert.equal(c.reply('adm-k2').at(-1).status, 'completed');
+  assert.equal(g.sockets.length, 1, 'one connection for the turn and its answers');
+  await assert.rejects(c.conn.approve('adm-k2', '', 5, 'once'), /request id/);
+  c.conn.close();
+});
+
+test('Stop is a session.interrupt of the turn\'s own generation, and the turn ends with Hermes saying so', async () => {
+  const g = gateway({ snapshot: { queue_held: false }, answer: (method, params, s) => {
+    if (method === 'prompt.submit') { s.after = () => { g.publish('message.start', {}, stamp('k3')); g.publish('message.delta', { text: 'working' }, stamp('k3')); }; return receipt('k3'); }
+    if (method === 'session.interrupt') { s.after = () => setTimeout(() => g.publish('message.complete', { text: '', status: 'interrupted' }, stamp('k3')), 10); return { execution_generation: 5, execution_state: 'idle' }; }
+  } });
+  const c = open(g);
+  c.send('long job', 'k3');
   await pause(30);
-  const approval = actions.find(a => a.type === 'approval').approval;
-  assert.deepEqual(approval, { runId: 'adm-k2', requestId: 'p-1', generation: 5, title: 'Approval needed', detail: 'rm -rf build', choices: ['once', 'deny'] });
-  await c.approve('adm-k2', 'p-1', 5, 'once');
-  assert.deepEqual(respond, { session_id: BOT, execution_generation: 5, prompt_id: 'p-1', choice: 'once' });
-  await pause(20);
-  assert.ok(actions.some(a => a.type === 'settled' && a.requestId === 'p-1' && a.generation === 5));
-  const question = actions.find(a => a.type === 'approval' && a.approval.kind === 'clarify').approval;
-  assert.equal(question.title, 'Which folder?');
-  await c.clarify('adm-k2', 'q-1', 5, 'a');
-  assert.deepEqual(respond, { session_id: BOT, execution_generation: 5, prompt_id: 'q-1', answer: 'a' });
-  await pause(20);
-  assert.equal(actions.at(-1).status, 'completed');
-  assert.equal(gw.sockets.length, 1, 'answers reuse the turn socket');
-  await assert.rejects(c.approve('adm-k2', '', 5, 'once'), /request id/);
-});
-
-test('Stop is a session.interrupt of the running generation, and the turn ends with Hermes saying so', async () => {
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot({ queue_held: false });
-    if (method === 'prompt.submit') { conn.after = () => conn.emit('message.delta', { text: 'working' }, stamp('k3')); return receipt('k3'); }
-    if (method === 'session.interrupt') {
-      conn.after = () => setTimeout(() => conn.emit('message.complete', { text: '', status: 'interrupted' }, stamp('k3')), 10);
-      return { execution_generation: 5, execution_state: 'idle' };
-    }
-    if (method === 'session.steer') return { status: 'queued', text: params.text, execution_generation: 5, authority_epoch: 1 };
-    return {};
-  });
-  const c = client(gw), actions = [];
-  c.streamTurn(BOT, 'long job', a => actions.push(a), { key: 'k3' });
+  await c.conn.steer('adm-k3', 'also check logs');
+  assert.deepEqual(g.sent.find(f => f.method === 'session.steer').params, { session_id: BOT, execution_generation: 5, text: 'also check logs' });
+  await c.conn.stop('adm-k3');
+  assert.deepEqual(g.sent.find(f => f.method === 'session.interrupt').params, { session_id: BOT, execution_generation: 5, hold_queue: true });
+  assert.equal(c.turn('a-k3').status, 'streaming', 'the Stop acknowledgement is not the end');
   await pause(30);
-  await c.steer('adm-k3', 'also check logs');
-  assert.deepEqual(gw.sent.find(f => f.method === 'session.steer').params, { session_id: BOT, execution_generation: 5, text: 'also check logs' });
-  await c.stop('adm-k3');
-  assert.deepEqual(gw.sent.find(f => f.method === 'session.interrupt').params, { session_id: BOT, execution_generation: 5, hold_queue: true });
-  assert.equal(actions.some(a => a.type === 'done'), false, 'the Stop acknowledgement is not the end');
-  await pause(20);
-  assert.deepEqual(actions.at(-1), { type: 'done', status: 'cancelled' });
+  assert.equal(c.reply('adm-k3').at(-1).status, 'cancelled');
+  c.conn.close();
 });
 
-test('Stop or Steer of a turn the phone no longer watches never hits the turn running now', async () => {
-  for (const status of ['terminal', 'started']) {
-    const gw = fakeGateway((method, params) => {
-      if (method === 'session.resume') return snapshot({ running: true, execution_generation: 9 }); // Desktop's turn B runs now
-      if (method === 'prompt.receipt') return receipt('A', { status, execution_generation: 7, outcome: status === 'terminal' ? 'completed' : null });
-      if (method === 'session.interrupt') return { execution_generation: params.execution_generation };
-      return {};
-    });
-    const c = client(gw);
-    if (status === 'terminal') {
-      await assert.rejects(c.stop('adm-A'), /already ended/);
-      await assert.rejects(c.steer('adm-A', 'more'), /already ended/);
-      assert.ok(!gw.sent.some(f => f.method === 'session.interrupt' || f.method === 'session.steer'), 'nothing sent to turn B');
+test('Stop or Steer of a turn whose generation isn\'t known asks its receipt, and never hits the turn running now', async () => {
+  for (const status of ['terminal', 'started', 'queued']) {
+    const g = gateway({ snapshot: { running: true, execution_generation: 9 }, answer: (method) => method === 'prompt.receipt' ? receipt('A', { status, execution_generation: status === 'queued' ? undefined : 7, outcome: status === 'terminal' ? 'completed' : null }) : undefined });
+    const c = open(g);
+    await pause();
+    if (status === 'started') {
+      await c.conn.stop('adm-A');
+      assert.equal(g.sent.find(f => f.method === 'session.interrupt').params.execution_generation, 7, "the admission's own generation");
     } else {
-      await c.stop('adm-A');
-      assert.equal(gw.sent.find(f => f.method === 'session.interrupt').params.execution_generation, 7, "the admission's own generation");
+      await assert.rejects(c.conn.stop('adm-A'), status === 'terminal' ? /already ended/ : /hasn't started/);
+      await assert.rejects(c.conn.steer('adm-A', 'more'), status === 'terminal' ? /already ended/ : /hasn't started/);
+      assert.ok(!g.sent.some(f => f.method === 'session.interrupt' || f.method === 'session.steer'), 'nothing sent to the running turn');
     }
+    c.conn.close();
   }
 });
 
-test('a dropped socket reconnects, replays missed events once, and restores open prompts', async () => {
-  let connects = 0;
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') { connects++; return snapshot(connects > 1 ? { running: true, prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] } : {}); }
-    if (method === 'prompt.submit') { conn.after = () => { conn.emit('message.delta', { text: 'A' }, stamp('k4')); conn.socket.drop(); }; return receipt('k4'); }
-    if (method === 'session.events.since') {
-      return { events: [
-        { type: 'message.delta', session_id: BOT, payload: { text: 'A' }, seq: 1, replay_epoch: 'e1', ...stamp('k4') },
-        { type: 'message.delta', session_id: BOT, payload: { text: 'B' }, seq: 2, replay_epoch: 'e1', ...stamp('k4') }],
-        snapshot_required: false, truncated: false, replay_epoch: 'e1', latest_seq: 2 };
-    }
-    if (method === 'prompt.receipt') return receipt('k4', { status: 'started' });
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'go', a => actions.push(a), { key: 'k4' });
+test('a dropped socket reconnects, replays missed events once, restores open prompts and never resubmits', async () => {
+  let resumes = 0;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume' && ++resumes > 1) return { ...g.state.snapshot, running: true, last_sequence: g.seq(), pending: [g.row('adm-k4', 'go', { input: 'k4', gen: 5 })], prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] };
+    if (method === 'prompt.submit') { s.after = () => { g.publish('message.start', {}, stamp('k4')); g.publish('message.delta', { text: 'A' }, stamp('k4')); s.drop(); g.publish('message.delta', { text: 'B' }, stamp('k4')); }; return receipt('k4'); }
+    if (method === 'prompt.receipt') return receipt('k4');
+  } });
+  const c = open(g);
+  c.send('go', 'k4');
   await pause(60);
-  assert.equal(gw.sockets.length, 2);
-  assert.deepEqual(gw.sent.find(f => f.method === 'session.events.since').params, { session_id: BOT, last_sequence: 1, replay_epoch: 'e1' });
-  assert.equal(actions.filter(a => a.type === 'delta').map(a => a.text).join(''), 'AB', 'the replayed A is not applied twice');
-  assert.equal(gw.sent.filter(f => f.method === 'prompt.submit').length, 1, 'never resubmitted');
-  const restored = actions.find(a => a.type === 'approval');
-  assert.equal(restored.approval.requestId, 'p-9');
+  assert.equal(g.sockets.length, 2);
+  const since = g.sent.find(f => f.method === 'session.events.since');
+  assert.deepEqual(since.params, { session_id: BOT, last_sequence: 2, replay_epoch: 'e1' });
+  assert.equal(c.text('adm-k4'), 'AB', 'the replayed A is not applied twice');
+  assert.equal(g.sent.filter(f => f.method === 'prompt.submit').length, 1, 'never resubmitted');
+  assert.equal(c.turn('a-k4').approval.requestId, 'p-9');
+  assert.equal(c.turn('a-k4').reconnecting, false);
+  c.conn.close();
 });
 
 test('a reconnect asks for the missed frames before re-attaching, and a live frame that beats the replay is not lost', async () => {
-  const gw = fakeGateway((method, params, conn) => {
-    const second = gw.sockets.indexOf(conn.socket) === 1;
-    if (method === 'session.resume') return snapshot(second ? { running: true, last_sequence: 4 } : {});
-    if (method === 'prompt.submit') { conn.after = () => { conn.emit('message.delta', { text: 'A' }, stamp('k9')); conn.socket.drop(); }; return receipt('k9'); }
-    if (method === 'session.events.since') {
-      gw.setSeq(3);
-      conn.emit('message.delta', { text: 'D' }, stamp('k9')); // live (seq 4), delivered before the replay's answer
-      return { events: [
-        { type: 'message.delta', session_id: BOT, payload: { text: 'B' }, seq: 2, replay_epoch: 'e1', ...stamp('k9') },
-        { type: 'message.delta', session_id: BOT, payload: { text: 'C' }, seq: 3, replay_epoch: 'e1', ...stamp('k9') }],
-        snapshot_required: false, truncated: false, replay_epoch: 'e1', latest_seq: 3 };
-    }
-    if (method === 'prompt.receipt') return receipt('k9', { status: 'started' });
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'go', a => actions.push(a), { key: 'k9' });
+  const g = gateway({ since: (params, ring, s) => {
+    // The gateway sends a live frame before it answers the replay (seq above the missed ones).
+    const d = g.publish('message.delta', { text: 'D' }, stamp('k9'));
+    s.deliver({ jsonrpc: '2.0', method: 'event', params: d });
+    return { events: ring.filter(e => e.seq > params.last_sequence && e !== d), snapshot_required: false, replay_epoch: 'e1', latest_seq: d.seq };
+  }, answer: (method, params, s) => {
+    if (method === 'prompt.submit') { s.after = () => { g.publish('message.start', {}, stamp('k9')); g.publish('message.delta', { text: 'A' }, stamp('k9')); s.drop(); g.publish('message.delta', { text: 'B' }, stamp('k9')); g.publish('message.delta', { text: 'C' }, stamp('k9')); }; return receipt('k9'); }
+    if (method === 'prompt.receipt') return receipt('k9');
+  } });
+  const c = open(g);
+  c.send('go', 'k9');
   await pause(60);
-  const second = gw.sent.filter(f => f.socket === 1).map(f => f.method);
+  const second = g.methods(1);
   assert.ok(second.indexOf('session.events.since') < second.indexOf('session.resume'), `Hermes's catch-up order: ${second}`);
-  assert.deepEqual(gw.sent.find(f => f.socket === 1 && f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
-  assert.equal(actions.filter(a => a.type === 'delta').map(a => a.text).join(''), 'ABCD');
+  assert.deepEqual(g.sent.find(f => f.socket === 1 && f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
+  assert.equal(c.text('adm-k9'), 'ABCD');
+  c.conn.close();
 });
 
 test('a turn on a stale Bot Chat id looks the chat up again (Desktop replaced it), instead of failing', async () => {
   const NEW = 'local-botchat-2';
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return params.session_id === NEW ? snapshot({ session_id: NEW }) : { error: 'not_bot_chat' };
-    if (method === 'prompt.submit') { conn.after = () => conn.emit('message.complete', { text: 'ok', status: 'complete' }, { ...stamp('k10'), session_id: NEW }); return receipt('k10'); }
-    return {};
-  });
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume') return params.session_id === NEW ? { ...g.state.snapshot, session_id: NEW, last_sequence: 0 } : { error: 'not_bot_chat' };
+    if (method === 'prompt.submit') { s.after = () => s.deliver({ jsonrpc: '2.0', method: 'event', params: { type: 'message.complete', session_id: NEW, payload: { text: 'ok', status: 'complete' }, seq: 1, replay_epoch: 'e1', ...stamp('k10') } }); return receipt('k10'); }
+  } });
   let resolved = 0;
-  const actions = [];
-  client(gw, { resolve: async () => { resolved++; return NEW; } }).streamTurn(BOT, 'hi', a => actions.push(a), { key: 'k10' });
+  const c = open(g, { resolve: async () => { resolved++; return NEW; } });
+  c.send('hi', 'k10');
   await pause(40);
   assert.equal(resolved, 1);
-  assert.equal(gw.sent.find(f => f.method === 'prompt.submit').params.session_id, NEW);
-  assert.deepEqual(actions.at(-1), { type: 'done', status: 'completed' });
+  assert.equal(g.sent.find(f => f.method === 'prompt.submit').params.session_id, NEW);
+  assert.equal(c.turn('a-k10').status, 'completed');
+  assert.equal(c.turn('a-k10').text, 'ok');
+  c.conn.close();
 });
 
 test('a Bot Chat the relay still refuses after a fresh lookup fails the turn once, with no retries', async () => {
-  const gw = fakeGateway((method) => method === 'session.resume' ? { error: 'not_bot_chat' } : {});
+  const g = gateway({ answer: (method) => method === 'session.resume' ? { error: 'not_bot_chat' } : undefined });
   let resolved = 0;
-  const actions = [];
-  client(gw, { resolve: async () => { resolved++; return BOT; } }).streamTurn(BOT, 'hi', a => actions.push(a), { key: 'k12' });
+  const c = open(g, { resolve: async () => { resolved++; return BOT; } });
+  c.send('hi', 'k12');
   await pause(60);
   assert.equal(resolved, 1);
-  assert.equal(gw.sockets.length, 1);
-  assert.equal(actions.length, 1);
-  assert.equal(actions[0].status, 'failed');
-  assert.equal(actions[0].code, 'not_bot_chat');
-  assert.equal(gw.sent.filter(f => f.method === 'prompt.submit').length, 0);
+  assert.equal(g.sockets.length, 1);
+  assert.deepEqual([c.turn('a-k12').status, c.turn('a-k12').errorCode], ['failed', 'not_bot_chat']);
+  assert.equal(g.sent.filter(f => f.method === 'prompt.submit').length, 0);
+  assert.match(c.turns().at(-1).error, /^Live updates stopped/);
 });
 
 test('with a Cloudflare Access token configured, the socket and the bridge reads carry it (as bridge.ts does)', async () => {
-  const gw = fakeGateway((method) => method === 'session.resume' ? snapshot() : {});
+  const g = gateway();
   const fetched = [];
   const fetchImpl = async (url, init) => { fetched.push(init.headers); return new Response(JSON.stringify({ messages: [] })); };
-  const c = client(gw, { fetchImpl, cfClientId: 'cf-id.access', cfClientSecret: 'cf-secret-value' });
-  const stop = c.streamTurn(BOT, 'x', () => {}, { key: 'k11' });
-  await pause(20);
-  stop();
-  assert.equal(gw.sockets[0].headers['CF-Access-Client-Id'], 'cf-id.access');
-  assert.equal(gw.sockets[0].headers['CF-Access-Client-Secret'], 'cf-secret-value');
-  await c.messages(BOT);
+  const c = open(g, { cfClientId: 'cf-id.access', cfClientSecret: 'cf-secret-value' });
+  await pause();
+  assert.equal(g.sockets[0].headers['CF-Access-Client-Id'], 'cf-id.access');
+  assert.equal(g.sockets[0].headers['CF-Access-Client-Secret'], 'cf-secret-value');
+  c.conn.close();
+  await new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', fetchImpl, cfClientId: 'cf-id.access', cfClientSecret: 'cf-secret-value' }).messages(BOT);
   assert.equal(fetched[0]['CF-Access-Client-Id'], 'cf-id.access');
   assert.equal(fetched[0]['CF-Access-Client-Secret'], 'cf-secret-value');
-  // Without one, nothing extra is sent.
-  const plain = fakeGateway((method) => method === 'session.resume' ? snapshot() : {});
-  const stop2 = client(plain).streamTurn(BOT, 'x', () => {}, { key: 'k13' });
-  await pause(20);
-  stop2();
+  const plain = gateway();
+  const c2 = open(plain);
+  await pause();
   assert.ok(!('CF-Access-Client-Id' in plain.sockets[0].headers));
+  c2.conn.close();
 });
 
-test('a submit whose receipt was lost is retried with the same key and shows the approval it asked for meanwhile', async () => {
+test('a submit whose receipt was lost is sent again with the same key and shows the approval it asked for meanwhile', async () => {
   let submits = 0;
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot(submits ? { running: true, last_sequence: 7,
-      prompts: [{ kind: 'approval', prompt_id: 'p-5', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] } : {});
-    if (method === 'prompt.submit') {
-      if (!submits++) { conn.socket.drop(); return receipt(params.submission_id); } // admitted, but the receipt never arrives
-      return receipt(params.submission_id); // Hermes de-duplicates: the same admission, already waiting on approval
-    }
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'deploy', a => actions.push(a), { key: 'k11' });
+  const prompts = [{ kind: 'approval', prompt_id: 'p-5', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }];
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume' && submits) return { ...g.state.snapshot, running: true, last_sequence: 7, prompts };
+    if (method === 'session.events.since') return { events: [], snapshot_required: true, replay_epoch: 'e1', latest_seq: 7 };
+    if (method === 'prompt.submit' && !submits++) { s.drop(); return receipt(params.submission_id); } // admitted, but the receipt never arrives
+  } });
+  const c = open(g);
+  c.send('deploy', 'k11');
   await pause(60);
-  const submitted = gw.sent.filter(f => f.method === 'prompt.submit');
-  assert.deepEqual(submitted.map(f => f.params.submission_id), ['k11', 'k11']);
-  const approval = actions.find(a => a.type === 'approval');
-  assert.equal(approval?.approval.requestId, 'p-5', 'the open approval from the snapshot is shown');
-  assert.equal(approval.approval.runId, 'adm-k11');
+  assert.deepEqual(g.sent.filter(f => f.method === 'prompt.submit').map(f => f.params.submission_id), ['k11', 'k11']);
+  assert.equal(c.turn('a-k11').approval?.requestId, 'p-5', 'the open approval from the snapshot is shown');
+  assert.equal(c.turn('a-k11').approval.runId, 'adm-k11');
+  c.conn.close();
 });
 
-test('a Retry of a connection_lost turn (a new stream, same key) shows the approval the admission is waiting on', async () => {
-  const down = { factory: () => { const s = { readyState: 0, send() {}, close() {} }; queueMicrotask(() => s.onclose?.({ code: 1006 })); return s; } };
+test('a Retry of a connection_lost turn (same key) shows the approval the admission is waiting on', async () => {
   let admitted = false;
-  const first = [];
-  const gw0 = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot();
-    if (method === 'prompt.submit') { admitted = true; conn.socket.drop(); return receipt(params.submission_id); }
-    return {};
-  });
-  client({ factory: (...a) => (admitted ? down.factory() : gw0.factory(...a)) }).streamTurn(BOT, 'deploy', a => first.push(a), { key: 'k12' });
+  const g0 = gateway({ answer: (method, params, s) => { if (method === 'prompt.submit') { admitted = true; s.drop(); return receipt(params.submission_id); } } });
+  const c = open((...a) => (admitted ? down() : g0.factory(...a)));
+  c.send('deploy', 'k12');
   await pause(80);
-  assert.equal(first.at(-1)?.code, 'connection_lost');
-  const gw = fakeGateway((method, params) => {
-    if (method === 'session.resume') return snapshot({ running: true, last_sequence: 7,
-      prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] });
-    if (method === 'prompt.submit') return receipt(params.submission_id); // de-duplicated: the existing admission
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'deploy', a => actions.push(a), { key: 'k12' });
-  await pause(60);
-  assert.equal(actions.find(a => a.type === 'approval')?.approval.requestId, 'p-9');
+  assert.equal(c.turn('a-k12').errorCode, 'connection_lost');
+  c.conn.close();
+  // Retry: the turn starts over with the same key, on a new connection that reaches Hermes.
+  const g = gateway({ snapshot: { running: true, prompts: [{ kind: 'approval', prompt_id: 'p-9', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] } });
+  const r = open(g);
+  r.state = { ...r.state, turns: c.turns().map(t => t.id === 'a-k12' ? { id: 'a-k12', role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'deploy', key: 'k12' } : t) };
+  r.conn.send('a-k12', 'deploy', 'k12');
+  await pause(40);
+  assert.equal(r.turn('a-k12').approval?.requestId, 'p-9');
+  r.conn.close();
 });
 
 test('a queued turn (no generation yet) that reconnects does not take another turn\'s open prompts', async () => {
-  const gw = fakeGateway((method, params, conn) => {
-    if (method === 'session.resume') return snapshot(gw.sockets.length > 1 ? { running: true,
-      prompts: [{ kind: 'approval', prompt_id: 'p-desk', execution_generation: 5, command: 'x', choices: ['once', 'deny'] }] } : {});
-    if (method === 'prompt.submit') { conn.after = () => conn.socket.drop(); return receipt(params.submission_id, { status: 'queued', execution_generation: undefined }); }
-    if (method === 'session.events.since') return { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 0 };
+  let resumes = 0;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume' && ++resumes > 1) return { ...g.state.snapshot, running: true, last_sequence: g.seq(), pending: [g.row('adm-desk', 'x'), g.row('adm-k13', 'later', { input: 'k13', status: 'queued', gen: null })],
+      prompts: [{ kind: 'approval', prompt_id: 'p-desk', execution_generation: 6, command: 'x', choices: ['once', 'deny'] }] };
+    if (method === 'prompt.submit') { s.after = () => s.drop(); return receipt(params.submission_id, { status: 'queued', execution_generation: undefined }); }
     if (method === 'prompt.receipt') return receipt('k13', { status: 'queued', execution_generation: undefined });
-    return {};
-  });
-  const actions = [];
-  const h = client(gw).streamTurn(BOT, 'later', a => actions.push(a), { key: 'k13' });
+  } });
+  const c = open(g);
+  c.send('later', 'k13');
   await pause(60);
-  assert.ok(gw.sockets.length >= 2, 'reconnected');
-  assert.ok(!actions.some(a => a.type === 'approval'), 'the Desktop turn\'s approval is not shown on the phone turn');
-  h.abort?.(); h.close?.(); if (typeof h === 'function') h();
+  assert.ok(g.sockets.length >= 2, 'reconnected');
+  assert.ok(!c.reply('adm-k13').some(t => t.approval), 'the Desktop turn\'s approval is not shown on the phone turn');
+  assert.equal(c.turn('a-k13').status, 'streaming');
+  c.conn.close();
 });
 
-test('a transient JSON-RPC error during a turn reconnects instead of failing the turn', async () => {
+test('a transient JSON-RPC error during a turn reconnects instead of failing it', async () => {
   let resumes = 0;
-  const gw = fakeGateway((method, params) => {
-    if (method === 'session.resume') { if (resumes++ === 1) return { error: '__internal' }; return snapshot(); }
-    if (method === 'prompt.submit') return receipt(params.submission_id);
-    if (method === 'session.events.since') return { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 0 };
+  const g = gateway({ answer: (method, params) => {
+    if (method === 'session.resume' && resumes++ === 1) return { error: '__internal' };
     if (method === 'prompt.receipt') return receipt('k14', { status: 'terminal', outcome: 'completed', result: { final_response: 'ok' } });
-    return {};
-  });
-  const actions = [];
-  client(gw).streamTurn(BOT, 'x', a => actions.push(a), { key: 'k14' });
+  } });
+  const c = open(g);
+  c.send('x', 'k14');
   await pause(20);
-  gw.sockets[0].drop();
+  g.sockets[0].drop();
   await pause(80);
-  assert.equal(actions.find(a => a.type === 'done')?.status, 'completed');
+  assert.equal(c.turn('a-k14').status, 'completed');
+  assert.equal(c.turn('a-k14').text, 'ok');
+  c.conn.close();
 });
 
 test('a re-attach whose resume lands on a new segment (first compaction: old tip == root) counts as moved', async () => {
-  const { attachBotChat } = await import('../node_modules/.cache/poc-shared-chat/gateway-chat.mjs');
   const sock = { request: async (method) => method === 'session.events.since'
     ? { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 3 }
     : { session_id: 'seg-1', replay_epoch: 'e2', last_sequence: 0, pending: [], prompts: [] } };
@@ -365,53 +279,56 @@ test('a re-attach whose resume lands on a new segment (first compaction: old tip
 
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {
   for (const [outcome, status, expect] of [['completed', 'terminal', 'completed'], [null, 'unknown', 'unknown']]) {
-    const gw = fakeGateway((method, params, conn) => {
-      if (method === 'session.resume') return snapshot();
-      if (method === 'prompt.submit') { conn.after = () => conn.socket.drop(); return receipt('k5'); }
-      if (method === 'session.events.since') return { events: [], snapshot_required: true, truncated: true, replay_epoch: 'e2', latest_seq: 9 };
+    const g = gateway({ since: () => ({ events: [], snapshot_required: true, truncated: true, replay_epoch: 'e2', latest_seq: 9 }), answer: (method, params, s) => {
+      if (method === 'prompt.submit') { s.after = () => s.drop(); return receipt('k5'); }
       if (method === 'prompt.receipt') return receipt('k5', { status, outcome, ...(status === 'terminal' ? { result: { final_response: 'Done while away' } } : {}) });
-      return {};
-    });
-    const actions = [];
-    client(gw).streamTurn(BOT, 'x', a => actions.push(a), { key: 'k5' });
+    } });
+    const c = open(g);
+    c.send('x', 'k5');
     await pause(60);
-    const done = actions.find(a => a.type === 'done');
-    assert.equal(done?.status, expect, outcome);
-    if (expect === 'completed') assert.ok(actions.some(a => a.type === 'final' && a.text === 'Done while away'));
-    if (expect === 'unknown') assert.equal(done.code, 'unknown_execution');
-    assert.equal(gw.sent.filter(f => f.method === 'prompt.submit').length, 1);
+    assert.equal(c.turn('a-k5').status, expect, outcome);
+    if (expect === 'completed') assert.equal(c.turn('a-k5').text, 'Done while away');
+    if (expect === 'unknown') assert.equal(c.turn('a-k5').errorCode, 'unknown_execution');
+    assert.equal(g.sent.filter(f => f.method === 'prompt.submit').length, 1);
+    c.conn.close();
   }
 });
 
 test('when the relay cannot be reached the turn fails as connection_lost (the app then reads history)', async () => {
-  const gw = { factory: () => { const s = { readyState: 0, send() {}, close() {} }; queueMicrotask(() => s.onclose?.({ code: 1006 })); return s; } };
-  const actions = [];
-  client(gw).streamTurn(BOT, 'x', a => actions.push(a), { key: 'k6' });
+  const c = open(down);
+  c.send('x', 'k6');
   await pause(60);
-  assert.deepEqual(actions.map(a => [a.type, a.code]), [['done', 'connection_lost']]);
+  assert.deepEqual([c.turn('a-k6').status, c.turn('a-k6').errorCode], ['failed', 'connection_lost']);
+  assert.deepEqual(c.effects.filter(e => e.type === 'done').map(e => [e.turnId, e.own, e.code]), [['a-k6', true, 'connection_lost']]);
+  c.conn.close();
 });
 
-test('refusals from the relay or Hermes end the turn with their reason', async () => {
-  const gw = fakeGateway((method) => method === 'session.resume' ? snapshot() : method === 'prompt.submit' ? { error: 'not_bot_chat' } : {});
-  const actions = [];
-  client(gw).streamTurn(BOT, 'x', a => actions.push(a), { key: 'k7' });
+test('a submit Hermes refuses ends that turn with its reason; the connection stays', async () => {
+  const g = gateway({ answer: (method) => method === 'prompt.submit' ? { error: 'not_bot_chat' } : undefined });
+  const c = open(g);
+  c.send('x', 'k7');
   await pause(30);
-  assert.deepEqual(actions.at(-1), { type: 'done', status: 'failed', code: 'not_bot_chat', error: 'Hermes refused the message (not_bot_chat).' });
+  assert.deepEqual([c.turn('a-k7').status, c.turn('a-k7').errorCode, c.turn('a-k7').error], ['failed', 'not_bot_chat', 'Hermes refused the message (not_bot_chat).']);
+  assert.equal(g.sockets[0].readyState, 1);
+  c.conn.close();
 });
 
 test('images are not sent through the shared chat yet; the turn says so instead of dropping them', async () => {
-  const gw = fakeGateway(() => ({}));
-  const actions = [];
-  client(gw).streamTurn(BOT, [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }], a => actions.push(a), { key: 'k8' });
+  const g = gateway();
+  const c = open(g);
+  c.state = { ...c.state, turns: [{ id: 'a-k8', role: 'assistant', text: '', steps: [], status: 'streaming', key: 'k8' }] };
+  c.conn.send('a-k8', [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA' } }], 'k8');
   await pause(10);
-  assert.equal(actions.at(-1).code, 'attachments_unsupported');
-  assert.equal(gw.sockets.length, 0);
+  assert.equal(c.turn('a-k8').errorCode, 'attachments_unsupported');
+  assert.equal(c.turn('a-k8').error, TEXT_ONLY);
+  assert.ok(!g.sent.some(f => f.method === 'prompt.submit'));
+  c.conn.close();
 });
 
 test('history comes from the bridge (session.transcript of the Bot Chat)', async () => {
   const calls = [];
   const fetchImpl = async (url, init) => { calls.push({ url, auth: init.headers.Authorization }); return new Response(JSON.stringify({ session_id: BOT, messages: [{ role: 'user', content: 'hi', timestamp: 1 }] })); };
-  const c = client({ factory() { throw new Error('no socket for history'); } }, { fetchImpl });
+  const c = new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', fetchImpl, socketFactory() { throw new Error('no socket for history'); } });
   const r = await c.messages(BOT);
   assert.deepEqual(r.messages, [{ role: 'user', content: 'hi', timestamp: 1 }]);
   assert.deepEqual(calls, [{ url: 'https://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/messages?limit=200', auth: `Bearer ${KEY}` }]);

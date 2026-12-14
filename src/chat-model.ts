@@ -52,7 +52,7 @@ export type AssistantTurn = {
   pendingSteer?: string;
   /** Mid-turn commentary sealed into its own bubble (Telegram sends these immediately). */
   note?: boolean;
-  /** A reply to a turn another surface (Desktop, the Webapp, the CLI) sent, mirrored live (mirror-turns.ts). */
+  /** A reply to a turn another surface (Desktop, the Webapp, the CLI) sent, mirrored live (chat-sync.ts). */
   mirrored?: boolean;
 };
 export type UserTurn = { id: string; role: "user"; text: string; at?: number;
@@ -157,7 +157,7 @@ export function applyStream(turns: Turn[], anchorId: string, actions: TurnAction
       if (a.type === "tool" && a.phase === "started" && out[open].text.trim()) {
         const cur = out[open];
         out[open] = { ...cur, status: "completed", note: true, thought: undefined, reconnecting: false };
-        out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, prompt: cur.prompt, key: cur.key, runId: cur.runId });
+        out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, prompt: cur.prompt, key: cur.key, runId: cur.runId, ...(cur.mirrored ? { mirrored: true } : {}) });
         open = out.length - 1;
       }
       out[open] = reduce(out[open], a);
@@ -170,10 +170,10 @@ export function applyStream(turns: Turn[], anchorId: string, actions: TurnAction
     const same = shown === a.text || (a.alreadyStreamed && (shown === a.text || shown.endsWith(a.text)));
     out[open] = { ...seal(open, shown ? "" : a.text), text: shown || a.text };
     if (shown && !same) {
-      out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, text: a.alreadyStreamed ? "" : a.text, prompt: cur.prompt, key: cur.key, runId: cur.runId });
+      out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, text: a.alreadyStreamed ? "" : a.text, prompt: cur.prompt, key: cur.key, runId: cur.runId, ...(cur.mirrored ? { mirrored: true } : {}) });
       open = out.length - 1;
     }
-    out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, prompt: cur.prompt, key: cur.key, runId: cur.runId });
+    out.push({ ...initialTurn(freshId()), at, startedAt: cur.startedAt, prompt: cur.prompt, key: cur.key, runId: cur.runId, ...(cur.mirrored ? { mirrored: true } : {}) });
     open = out.length - 1;
   }
   return [...head, ...out, ...tail];

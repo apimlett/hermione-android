@@ -3,7 +3,7 @@ import type { Backend, Bot, CommandResult } from "./backend";
 import type { HermesConfig } from "./config";
 import { type AssistantTurn, type Turn, parseMessages } from "./chat-model";
 import { historyRefreshCanApply, loadTurns } from "./history-turns";
-import { mergeHistory } from "./mirror-turns";
+import { mergeHistory, type SyncMeta } from "./chat-sync";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { splitFiles } from "./files";
 import { skillDisplay } from "./slash";
@@ -13,7 +13,9 @@ import { createStore, useStore } from "./store";
 import { faceMood, type FaceMood } from "./ui/face-state";
 import { activityLine } from "./ui/activity";
 
-export type BotChat = { sessionId?: string; turns: Turn[]; busy: boolean; loaded: boolean; error?: string };
+export type BotChat = { sessionId?: string; turns: Turn[]; busy: boolean; loaded: boolean; error?: string;
+  /** The shared Bot Chat's sync state (chat-sync.ts owns it); absent for an API-server chat. */
+  sync?: SyncMeta };
 export type Ctx = {
   ready: boolean; demo: boolean; config: HermesConfig | null; backend: Backend | null;
   bots: Bot[]; botsLoaded: boolean; botsError?: string; reloadBots: () => Promise<void>;
