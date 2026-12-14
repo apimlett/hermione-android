@@ -235,6 +235,30 @@ test('a Retry of a connection_lost turn (same key) shows the approval the admiss
   r.conn.close();
 });
 
+test('a Retry (same key) of a lost turn that Hermes already finished shows its reply, read from the receipt', async () => {
+  let admitted = false;
+  const g0 = gateway({ answer: (method, params, s) => { if (method === 'prompt.submit') { admitted = true; s.drop(); return receipt(params.submission_id); } } });
+  const c = open((...a) => (admitted ? down() : g0.factory(...a)));
+  c.send('long task', 'k16');
+  await pause(80);
+  assert.equal(c.turn('a-k16').errorCode, 'connection_lost');
+  c.conn.close();
+  // Hermes finished the turn meanwhile. The resubmit's answer names that admission, ended, but (as every
+  // prompt.submit answer) carries no result: the reply is in the receipt with include_result.
+  const g = gateway({ answer: (method, params) => {
+    if (method === 'prompt.submit') return receipt(params.submission_id, { status: 'terminal', outcome: 'completed' });
+    if (method === 'prompt.receipt') return receipt('k16', { status: 'terminal', outcome: 'completed', ...(params.include_result ? { result: { final_response: 'finished while away' } } : {}) });
+  } });
+  const r = open(g);
+  r.state = { ...r.state, turns: c.turns().map(t => t.id === 'a-k16' ? { id: 'a-k16', role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'long task', key: 'k16' } : t) };
+  r.conn.send('a-k16', 'long task', 'k16');
+  await pause(40);
+  assert.deepEqual([r.turn('a-k16').status, r.turn('a-k16').text], ['completed', 'finished while away']);
+  assert.deepEqual(g.sent.filter(f => f.method === 'prompt.receipt').map(f => f.params), [{ session_id: BOT, admission_id: 'adm-k16', include_result: true }]);
+  assert.deepEqual(r.effects.filter(e => e.type === 'done').map(e => [e.turnId, e.status, e.text]), [['a-k16', 'completed', 'finished while away']], 'one end, with the reply');
+  r.conn.close();
+});
+
 test('a queued turn (no generation yet) that reconnects does not take another turn\'s open prompts', async () => {
   let resumes = 0;
   const g = gateway({ answer: (method, params, s) => {

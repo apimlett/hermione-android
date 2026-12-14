@@ -139,11 +139,15 @@ export class BotChatConnection implements BotChatHandle {
     for (const w of this.waiting.splice(0)) w.resolve();
     // The phone's own turns that may have ended unseen (running, or given up on as connection_lost):
     // their receipts say how. Never resubmitted.
-    for (const adm of ownUnsettled(this.host.chat()))
-      void sock.request<any>("prompt.receipt", { session_id: this.ids.tip, admission_id: adm, include_result: true })
-        .then((rc) => this.host.dispatch({ type: "receipt", admissionId: adm, receipt: rc }), () => {});
+    for (const adm of ownUnsettled(this.host.chat())) this.askReceipt(sock, adm);
     this.flush();
     return sock;
+  }
+
+  /** How one of the phone's own admissions ended, with what it said (its stored result). */
+  private askReceipt(sock: GatewaySocket, adm: string) {
+    void sock.request<any>("prompt.receipt", { session_id: this.ids.tip, admission_id: adm, include_result: true })
+      .then((rc) => this.host.dispatch({ type: "receipt", admissionId: adm, receipt: rc }), () => {});
   }
 
   private event(ev: any) {
@@ -168,6 +172,9 @@ export class BotChatConnection implements BotChatHandle {
       sock.request<any>("prompt.submit", { session_id: this.ids.tip, text: item.text, submission_id: item.key }).then((r) => {
         this.outbox = this.outbox.filter((x) => x !== item);
         this.host.dispatch({ type: "admitted", turnId: item.turnId, receipt: r });
+        // The same key again (a Retry, or a send whose receipt was lost) on an admission Hermes already
+        // ended: the answer has no result, the receipt does.
+        if (r?.status === "terminal" && typeof r.admission_id === "string") this.askReceipt(sock, r.admission_id);
       }, (e) => {
         item.inFlight = false;
         if (!(e instanceof GatewayRpcError)) return; // the socket dropped: sent again after the re-attach

@@ -410,3 +410,21 @@ test('a turn given up as connection_lost that Hermes finished unseen ends from i
   assert.deepEqual(d.ids(), ['h1', 'h2', 'u-a2', 'h4']);
   assert.ok(!d.turns().some(t => t.status === 'failed'));
 });
+
+test('a turn its receipt ends with no stored result (nothing to show) reads its reply from history', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'task');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.on({ type: 'receipt', admissionId: 'adm-p', receipt: { admission_id: 'adm-p', status: 'terminal', outcome: 'completed' } });
+  assert.equal(c.find('a1').status, 'completed');
+  assert.deepEqual(c.effects.filter(e => e.type === 'loadHistory').length, 1);
+  c.on({ type: 'history', turns: [...history, { id: 'h3', role: 'user', text: 'task' }, { id: 'h4', role: 'assistant', text: 'stored reply', steps: [], status: 'completed' }] });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'h4'], 'the empty reply gives way to the stored one');
+  // A receipt with its result needs no history.
+  const d = chat([...history]);
+  mine(d, 'a2', 'k2', 'task');
+  d.on({ type: 'admitted', turnId: 'a2', receipt: { admission_id: 'adm-q', status: 'started', execution_generation: 5 } });
+  d.on({ type: 'receipt', admissionId: 'adm-q', receipt: { admission_id: 'adm-q', status: 'terminal', outcome: 'completed', result: { final_response: 'here' } } });
+  assert.equal(d.find('a2').text, 'here');
+  assert.ok(!d.effects.some(e => e.type === 'loadHistory'));
+});

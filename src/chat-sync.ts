@@ -352,7 +352,9 @@ class Draft {
     if (typeof receipt.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
     this.release(adm);
     this.syncPrompts(adm);
-    this.apply(adm, receiptActions(receipt));
+    // A resubmitted key can name an admission Hermes already ended. A submit answer says how it ended but
+    // not what it said (it has no result): the receipt the connection asks next settles it.
+    if (receipt?.status !== "terminal" || receipt.result) this.apply(adm, receiptActions(receipt));
   }
   failOwn(turnId: string, status: "failed", code: string, error: string, final = true) {
     const t = this.turns.find((x): x is AssistantTurn => isA(x) && x.id === turnId);
@@ -366,7 +368,10 @@ class Draft {
     // Hermes still knows the turn: an end the phone decided alone gives way to what the receipt says.
     if (["started", "terminal", "unknown"].includes(receipt?.status)) this.revive(adm);
     if (typeof receipt?.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
-    this.apply(adm, receiptActions(receipt));
+    const settles = this.running(adm), actions = receiptActions(receipt);
+    this.apply(adm, actions);
+    // Completed with no stored result (none saved, or no longer kept): its reply is in history.
+    if (settles && !receipt?.result && actions.some((a) => a.type === "done" && a.status === "completed")) this.effects.push({ type: "loadHistory" });
   }
   status(status: ConnStatus) {
     this.sync.conn = status;
