@@ -2,13 +2,17 @@
 // and a fanout to every attached socket) and a chat driven by the real BotChatConnection + chat-sync
 // reducer, the way app-state wires them. Fake sockets: client behaviour only, not live Hermes.
 import { execSync } from 'node:child_process';
-const out = 'node_modules/.cache/poc-shared-chat';
-// Fixed command strings (no input): bundle the TypeScript sources for node.
+import { rmSync } from 'node:fs';
+// One bundle directory per process: the test files that use this harness run in parallel, and one must never
+// import a bundle another is rewriting.
+const out = `node_modules/.cache/poc-shared-chat/h-${process.pid}`;
+// Fixed command strings (no input: fixed file names and this process's numeric pid): bundle the TypeScript sources for node.
 for (const f of ['gateway-chat', 'bot-chat-connection', 'chat-sync'])
   execSync(`./node_modules/.bin/esbuild src/${f}.ts --bundle --format=esm --platform=node --alias:expo/fetch=./test/fetch-shim.mjs --outfile=${out}/h-${f}.mjs --log-level=error`);
 export const gw = await import(`../${out}/h-gateway-chat.mjs`);
 export const { BotChatConnection, TEXT_ONLY } = await import(`../${out}/h-bot-chat-connection.mjs`);
 export const { reduceChat } = await import(`../${out}/h-chat-sync.mjs`);
+rmSync(out, { recursive: true, force: true });
 
 export const pause = (ms = 20) => new Promise(r => setTimeout(r, ms));
 export const BOT = 'local-botchat-1';
