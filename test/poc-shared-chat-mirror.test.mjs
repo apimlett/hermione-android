@@ -356,3 +356,21 @@ test('an approval answered from a notification while the connection is paused in
     assert.equal(g.sockets[1].readyState, 3, 'paused again once it is answered');
   } finally { c.conn.close(); }
 });
+
+test('backgrounded while its socket is still opening, the connection pauses once the socket opens instead of attaching', async () => {
+  const g = gateway();
+  let release; const ready = new Promise(r => { release = r; });
+  // The socket opens only once `ready` resolves.
+  const slow = (...a) => { const s = g.factory(...a); let handler; Object.defineProperty(s, 'onopen', { configurable: true, get: () => () => { void ready.then(() => handler?.()); }, set: (f) => { handler = f; } }); return s; };
+  const c = open(slow);
+  try {
+    await pause();
+    c.conn.background(true); // the phone locks during the open
+    release();
+    await pause(40);
+    assert.equal(g.sockets.length, 1);
+    assert.equal(g.sockets[0].readyState, 3, 'closed as soon as it opened');
+    assert.ok(!g.sent.some(f => f.method === 'session.resume'), 'never attached in the background');
+    assert.ok(!c.events.some(e => e.type === 'status' && e.status === 'live'));
+  } finally { c.conn.close(); }
+});

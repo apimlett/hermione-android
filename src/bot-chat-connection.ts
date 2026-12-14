@@ -109,7 +109,8 @@ export class BotChatConnection implements BotChatHandle {
   private async connect(): Promise<GatewaySocket> {
     const sock = await GatewaySocket.open(this.o);
     this.sock = sock;
-    if (this.closed) { sock.close(); return sock; }
+    // Closed while it opened, or paused in the background with nothing that needs it: not attached.
+    if (this.closed || (this.bg && !this.needed())) { sock.close(); return sock; }
     // Live frames wait until the replay is applied: one handled first would raise lastSeq past the
     // replayed frames, and they'd be dropped as already seen.
     let held: any[] | null = [];
