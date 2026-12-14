@@ -194,3 +194,30 @@ test('an API-server chat (no shared Bot Chat) still streams its turn as before',
   await a.ctx.send(bot, 'hello');
   assert.equal(a.streamed.length, 1);
 });
+
+test('a shared turn lost as connection_lost is not settled from history by its prompt text (an older identical prompt)', async () => {
+  const a = app({ history: [{ id: 1, role: 'user', content: 'continue', timestamp: 1 }, { id: 2, role: 'assistant', content: 'an old answer', timestamp: 2 }] });
+  a.ctx.setActive(bot.id);
+  await pause();
+  await a.ctx.syncChat(bot); // the chat knows its session
+  await a.ctx.send(bot, 'continue');
+  const reply = a.chats().b1.turns.find(t => t.role === 'assistant' && t.status === 'streaming');
+  a.emit({ type: 'submit', turnId: reply.id, key: 'key' });
+  a.emit({ type: 'lost', error: 'gone' });
+  await pause(20);
+  const t = a.chats().b1.turns.find(x => x.id === reply.id);
+  assert.deepEqual([t.status, t.errorCode, t.text], ['failed', 'connection_lost', '']);
+});
+
+test('a send made before the first history load arrives still gets the scrollback', async () => {
+  const a = app();
+  let release; a.gateMessages(new Promise(r => { release = r; }));
+  const load = a.ctx.loadChat(bot);
+  await pause();
+  await a.ctx.send(bot, 'early');
+  release();
+  await load;
+  const ids = a.chats().b1.turns.map(t => t.id);
+  assert.deepEqual(ids.slice(0, 2), ['hb1:1', 'hb1:2']);
+  assert.ok(a.chats().b1.turns.some(t => t.text === 'early'));
+});

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 execSync('./node_modules/.bin/esbuild src/chat-sync.ts --bundle --format=esm --platform=node --outfile=node_modules/.cache/poc-shared-chat/chat-sync.mjs --log-level=error');
-const { reduceChat, mergeHistory, mirrorLabel, generationOf, ownRunning } = await import('../node_modules/.cache/poc-shared-chat/chat-sync.mjs');
+const { reduceChat, mergeHistory, mirrorLabel, generationOf, ownRunning, ownUnsettled } = await import('../node_modules/.cache/poc-shared-chat/chat-sync.mjs');
 
 const DESKTOP = { name: 'hermes-desktop', kind: 'desktop' };
 /** A chat driven by reducer events; `effects` collects what the app would do. */
@@ -381,4 +381,32 @@ test('a turn history stores keeps the id the chat showed it under, so its reacti
   assert.equal(c.find('a1').status, 'completed');
   c.on({ type: 'history', turns: stored });
   assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'a1'], 'stable across reloads');
+});
+
+test('a turn Hermes itself ended stays ended, even if an attach\'s pending rows still list it for a moment', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-d')); c.frame('message.start', {}, st('adm-d'));
+  c.frame('message.complete', { text: 'done', status: 'complete' }, st('adm-d'));
+  c.attach({ pending: [c.row('adm-d')] }, { gap: true });
+  assert.equal(c.find('m-adm-d').status, 'completed');
+  assert.equal(c.find('m-adm-d').text, 'done');
+});
+
+test('a turn given up as connection_lost that Hermes finished unseen ends from its receipt, or gives way to history', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'long task');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.on({ type: 'lost', error: 'gone' });
+  assert.deepEqual(ownRunning(c.state), [], 'not running');
+  assert.deepEqual(ownUnsettled(c.state), ['adm-p'], 'but its receipt is still asked');
+  c.on({ type: 'receipt', admissionId: 'adm-p', receipt: { status: 'terminal', outcome: 'completed', result: { final_response: 'finished while away' } } });
+  assert.deepEqual([c.find('a1').status, c.find('a1').text, c.find('a1').errorCode], ['completed', 'finished while away', undefined]);
+  assert.deepEqual(ownUnsettled(c.state), []);
+  // Without a receipt (a send lost before its receipt): history answering its prompt replaces it.
+  const d = chat([...history]);
+  mine(d, 'a2', 'k2', 'other task');
+  d.on({ type: 'lost', error: 'gone' });
+  d.on({ type: 'history', turns: [...history, { id: 'h3', role: 'user', text: 'other task' }, { id: 'h4', role: 'assistant', text: 'stored answer', steps: [], status: 'completed' }] });
+  assert.deepEqual(d.ids(), ['h1', 'h2', 'u-a2', 'h4']);
+  assert.ok(!d.turns().some(t => t.status === 'failed'));
 });

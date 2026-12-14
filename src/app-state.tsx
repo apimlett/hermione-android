@@ -100,9 +100,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         if (loadGeneration.current[bot.id] !== generation) return;
         const { history, turns } = loadTurns(raw, [], bot.id);
-        // Turns the phone added before history arrived win; mirrored ones merge with it.
-        const ownTurns = (c: BotChat) => c.turns.some((t) => !(t.role === "assistant" && t.mirrored) && !(t.role === "user" && t.mirrorOf));
-        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: ownTurns(c) ? c.turns : mergeHistory(turns, c.turns), loaded: true, error: undefined }));
+        // Merged by id with whatever the chat already shows (a send made before history arrived stays).
+        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: mergeHistory(turns, c.turns), loaded: true, error: undefined }));
         const last = history[history.length - 1];
         if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
       } catch (e: any) { if (loadGeneration.current[bot.id] === generation) patchChat(bot.id, (c) => ({ ...c, loaded: true, error: String(e?.message ?? e) })); }
@@ -154,16 +153,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       case "done": {
         if (e.text) setPreview((p) => ({ ...p, [bot.id]: plain(e.text) }));
         touch(bot.id);
-        if (!e.own) return;
-        if (e.code !== "connection_lost") { ownDone(bot, e); return; }
-        // The connection gave up: history may already have the reply.
-        const t = chats()[bot.id]?.turns.find((x): x is AssistantTurn => x.id === e.turnId && x.role === "assistant");
-        const sid = chats()[bot.id]?.sessionId;
-        void (t?.prompt && sid ? recoverFromHistory(bot, sid, t.prompt) : Promise.resolve(undefined)).then((reply) => {
-          if (!reply) { ownDone(bot, e); return; }
-          patchTurn(bot.id, e.turnId, (x) => (x.status === "failed" && x.errorCode === "connection_lost" ? { ...x, text: reply, status: "completed", error: undefined, errorCode: undefined } : x));
-          ownDone(bot, { ...e, status: "completed", text: reply });
-        });
+        // A connection_lost end is provisional: the next attach's receipt, or history, settles it (never a
+        // guess by prompt text, which an older identical prompt would answer).
+        if (e.own) ownDone(bot, e);
       }
     }
   };

@@ -294,12 +294,40 @@ test('a turn that finished while disconnected ends from its receipt; an unknown 
   }
 });
 
-test('when the relay cannot be reached the turn fails as connection_lost (the app then reads history)', async () => {
+test('when the relay cannot be reached the turn fails as connection_lost (provisionally: the receipt or history settles it later)', async () => {
   const c = open(down);
   c.send('x', 'k6');
   await pause(60);
   assert.deepEqual([c.turn('a-k6').status, c.turn('a-k6').errorCode], ['failed', 'connection_lost']);
   assert.deepEqual(c.effects.filter(e => e.type === 'done').map(e => [e.turnId, e.own, e.code]), [['a-k6', true, 'connection_lost']]);
+  c.conn.close();
+});
+
+test('every send gets its own retry budget: a second one during the same outage also ends as connection_lost', async () => {
+  const c = open(down);
+  c.send('x', 'k6a');
+  await pause(60);
+  assert.equal(c.turn('a-k6a').errorCode, 'connection_lost');
+  c.send('y', 'k6b');
+  await pause(60);
+  assert.deepEqual([c.turn('a-k6b').status, c.turn('a-k6b').errorCode], ['failed', 'connection_lost']);
+  c.conn.close();
+});
+
+test('after a lost connection, the next attach asks the receipt of the turn it gave up on, and shows how it ended', async () => {
+  let reachable = true;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'prompt.submit') { s.after = () => { reachable = false; s.drop(); }; return receipt('k15'); }
+    if (method === 'prompt.receipt') return receipt('k15', { status: 'terminal', outcome: 'completed', result: { final_response: 'done while away' } });
+  } });
+  const c = open((...a) => (reachable ? g.factory(...a) : down()));
+  c.send('long', 'k15');
+  await pause(60);
+  assert.equal(c.turn('a-k15').errorCode, 'connection_lost');
+  reachable = true;
+  await pause(40);
+  assert.ok(g.sent.some(f => f.method === 'prompt.receipt' && f.params.admission_id === 'adm-k15'));
+  assert.deepEqual([c.turn('a-k15').status, c.turn('a-k15').text], ['completed', 'done while away']);
   c.conn.close();
 });
 

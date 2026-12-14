@@ -30,7 +30,8 @@ export type SyncMeta = {
   prompts: Record<string, OpenPrompt>;
   /** Frames of an admission whose pending row (whose turn it is) hasn't arrived yet. */
   held: Record<string, any[]>;
-  /** Admissions that ended: late or replayed frames change nothing. */
+  /** Admissions Hermes ended (a final frame or receipt): late or replayed frames change nothing. An end
+   *  the phone decided alone (a lost connection, a refusal, a turn gone at an attach) isn't listed. */
   ended: string[];
 };
 export type ChatState = { turns: Turn[]; busy: boolean; sync?: SyncMeta };
@@ -129,6 +130,19 @@ export function ownRunning(chat: ChatState | undefined): string[] {
   return (chat?.turns ?? []).filter((t): t is AssistantTurn => isA(t) && !t.mirrored && !t.local && t.status === "streaming" && !!t.runId).map((t) => t.runId!);
 }
 
+const lostOnPhone = (t: AssistantTurn) => t.status === "failed" && t.errorCode === "connection_lost";
+/** The phone's own admitted turns whose end isn't settled: running, or given up on by the phone alone
+ *  (connection_lost). Every attach asks their receipts. */
+export function ownUnsettled(chat: ChatState | undefined): string[] {
+  const turns = chat?.turns ?? [], ended = new Set(chat?.sync?.ended ?? []);
+  const out = new Set<string>();
+  for (const t of turns) if (isA(t) && !t.mirrored && !t.local && t.runId && !ended.has(t.runId)) {
+    const last = [...turns].reverse().find((x): x is AssistantTurn => isA(x) && x.runId === t.runId)!;
+    if (last.status === "streaming" || lostOnPhone(last)) out.add(t.runId);
+  }
+  return [...out];
+}
+
 class Draft {
   turns: Turn[];
   sync: SyncMeta;
@@ -154,15 +168,10 @@ class Draft {
     return this.turns.find((t): t is AssistantTurn => isA(t) && t.id === replyId(adm));
   }
   private running(adm: string) { return this.turns.some((t) => isA(t) && t.runId === adm && t.status === "streaming"); }
-  /** Ended only on the phone (its connection gave up, or a refusal) while Hermes still runs it. */
-  private provisional(adm: string) {
-    const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
-    return !!last && last.status === "failed" && last.errorCode === "connection_lost";
-  }
-  /** Hermes says the turn still runs: it runs here again (its last segment streams on). */
+  /** Hermes shows the turn still running (a frame, an attach, a receipt): unless Hermes itself ended it,
+   *  it runs here again (its last segment streams on), whatever the phone decided alone. */
   private revive(adm: string) {
-    this.sync.ended = this.sync.ended.filter((x) => x !== adm);
-    if (this.running(adm)) return;
+    if (this.running(adm) || this.sync.ended.includes(adm)) return;
     const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
     if (!last) return;
     this.turns = this.turns.map((t) => (t === last ? { ...last, status: "streaming", error: undefined, errorCode: undefined, ...(last.text.trim() ? {} : { note: undefined }) } : t));
@@ -179,7 +188,8 @@ class Draft {
   }
 
   // ---- applying a turn's actions
-  private apply(adm: string, actions: TurnAction[]) {
+  /** `final`: Hermes ended it (a frame or receipt), so it stays ended; else the phone decided alone. */
+  private apply(adm: string, actions: TurnAction[], final = true) {
     const head = this.anchor(adm);
     if (!head || !actions.length || !this.running(adm)) return;
     const shown = new Set(this.turns.filter((t): t is AssistantTurn => isA(t) && t.runId === adm && !!t.approval).map((t) => t.approval!.requestId));
@@ -191,7 +201,7 @@ class Draft {
       if (a.type === "approval") this.effects.push({ type: "approval", turnId: head.id, approval: { ...a.approval, runId: a.approval.runId ?? adm } });
       if (a.type === "settled") this.effects.push({ type: "settled", requestId: a.requestId });
       if (a.type === "done") {
-        this.end(adm);
+        if (final) this.end(adm);
         const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
         const text = this.turns.filter((t): t is AssistantTurn => isA(t) && t.runId === adm).map((t) => t.text).filter(Boolean).join("\n\n");
         this.effects.push({ type: "done", turnId: head.id, own, status: a.status, text, ...(last?.error ? { error: last.error } : {}), ...(last?.errorCode ? { code: last.errorCode } : {}) });
@@ -251,7 +261,7 @@ class Draft {
   private route(adm: string, ev: any) {
     if (this.sync.ended.includes(adm)) return;
     if (typeof ev.execution_generation === "number") this.sync.gens[adm] = ev.execution_generation;
-    if (this.anchor(adm)) { if (this.provisional(adm)) this.revive(adm); this.apply(adm, gatewayActions(ev, adm)); return; }
+    if (this.anchor(adm)) { this.revive(adm); this.apply(adm, gatewayActions(ev, adm)); return; }
     const row = this.sync.rows[adm];
     if (!row) {
       // Whose turn this is isn't known yet: hold its frames until its pending row (or the phone's own
@@ -283,11 +293,12 @@ class Draft {
       // Another surface's reply shown as running that no longer runs ended while nothing watched: end it
       // (history has its stored form). The phone's own turns end from their receipts (the connection asks).
       for (const t of this.turns) if (isA(t) && t.mirrored && t.runId && t.status === "streaming" && !running.includes(t.runId) && !waiting.has(t.runId)) {
-        this.apply(t.runId, [{ type: "done", status: "completed" }]); stale = true;
+        this.apply(t.runId, [{ type: "done", status: "completed" }], false); stale = true;
       }
       for (const adm of running) {
-        if (!this.anchor(adm)) { const row = this.sync.rows[adm]; if (!row) continue; this.begin(adm, row); }
-        this.revive(adm); // Hermes runs it: whatever ended it on the phone (a lost connection, a refusal) is over
+        if (!this.anchor(adm)) { const row = this.sync.rows[adm]; if (!row || this.sync.ended.includes(adm)) continue; this.begin(adm, row); }
+        if (this.sync.ended.includes(adm)) continue; // Hermes ended it; the pending rows just lag
+        this.revive(adm); // Hermes runs it: an end the phone decided alone (a lost connection, a refusal) is over
         this.rebuild(adm, snap, backfill);
       }
       if (gap || stale) this.effects.push({ type: "loadHistory" });
@@ -343,16 +354,17 @@ class Draft {
     this.syncPrompts(adm);
     this.apply(adm, receiptActions(receipt));
   }
-  failOwn(turnId: string, status: "failed", code: string, error: string) {
+  failOwn(turnId: string, status: "failed", code: string, error: string, final = true) {
     const t = this.turns.find((x): x is AssistantTurn => isA(x) && x.id === turnId);
     if (!t || t.status !== "streaming") return;
-    if (t.runId) { this.apply(t.runId, [{ type: "done", status, code, error }]); return; }
+    if (t.runId) { this.apply(t.runId, [{ type: "done", status, code, error }], final); return; }
     this.turns = applyStream(this.turns, turnId, [{ type: "done", status, code, error }], this.freshId, this.at);
     this.effects.push({ type: "done", turnId, own: true, status, text: "", error, code });
   }
   receipt(adm: string, receipt: any) {
     if (!this.anchor(adm)) return;
-    if (receipt?.status === "started" && this.provisional(adm)) this.revive(adm);
+    // Hermes still knows the turn: an end the phone decided alone gives way to what the receipt says.
+    if (["started", "terminal", "unknown"].includes(receipt?.status)) this.revive(adm);
     if (typeof receipt?.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
     this.apply(adm, receiptActions(receipt));
   }
@@ -369,15 +381,12 @@ class Draft {
   }
   lost(error: string) {
     // Provisional: Hermes may still run these. Any sign that it does (a frame, an attach, a receipt) revives them.
-    const live = this.ownLive();
-    for (const t of live) this.failOwn(t.id, "failed", "connection_lost", error);
-    const runs = new Set(live.map((t) => t.runId).filter(Boolean));
-    this.sync.ended = this.sync.ended.filter((x) => !runs.has(x));
+    for (const t of this.ownLive()) this.failOwn(t.id, "failed", "connection_lost", error, false);
   }
   refused(reason: string, message: string) {
     this.sync.conn = "refused";
-    for (const t of this.ownLive()) this.failOwn(t.id, "failed", reason, message);
-    for (const t of this.turns) if (isA(t) && t.mirrored && t.runId && t.status === "streaming") this.apply(t.runId, [{ type: "done", status: "completed" }]);
+    for (const t of this.ownLive()) this.failOwn(t.id, "failed", reason, message, false);
+    for (const t of this.turns) if (isA(t) && t.mirrored && t.runId && t.status === "streaming") this.apply(t.runId, [{ type: "done", status: "completed" }], false);
     this.turns = [...this.turns, { ...initialTurn(this.freshId()), status: "failed", error: `Live updates stopped: ${message}`, errorCode: reason, at: this.at, local: true }];
   }
 }
@@ -430,7 +439,8 @@ export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
   const answered = (prompt: string, f: number) => history.some((t, k) => k >= f && t.role === "user" && textOf(t) === prompt.trim() && history[k + 1]?.role === "assistant");
   const covered = (t: AssistantTurn, f: number) => t.prompt !== undefined && t.prompt.trim()
     ? answered(t.prompt, f) : history.some((x, k) => k > f && isA(x) && !taken.has(k));
-  const keepReply = (t: AssistantTurn, f: number) => t.status !== "completed" || !covered(t, f);
+  // A reply the phone gave up on alone (connection_lost) is settled by history like a finished one.
+  const keepReply = (t: AssistantTurn, f: number) => (t.status !== "completed" && !lostOnPhone(t)) || !covered(t, f);
   const keep = shown.map((t, i) => {
     if (pos.has(t.id)) return false;
     if (t.local) return true;

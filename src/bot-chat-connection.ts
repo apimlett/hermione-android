@@ -11,7 +11,7 @@
 // (gateway/session_authority.py _publish_pending). A row whose input_id is one of the phone's submission
 // keys is the phone's own turn (the CLI's mark_own, hermes_cli/gateway_connection.py).
 import type { ApprovalChoice } from "./chat-model";
-import { emptySync, generationOf, ownRunning, type ChatState, type SyncEvent } from "./chat-sync";
+import { emptySync, generationOf, ownRunning, ownUnsettled, type ChatState, type SyncEvent } from "./chat-sync";
 import { attachBotChat, type BotChatIds, DEFAULT_BACKOFF, GatewayRpcError, GatewaySocket, SHARED_CHAT_CLIENT, type SharedChatOptions } from "./gateway-chat";
 import type { TurnInput } from "./run-stream";
 
@@ -46,6 +46,9 @@ export class BotChatConnection implements BotChatHandle {
   /** Sends without a receipt yet; after a drop they're submitted again with the same key (Hermes keeps one admission). */
   private outbox: { turnId: string; text: string; key: string; inFlight: boolean }[] = [];
   private wake: (() => void) | null = null;
+  /** Connect failures in a row, and whether the phone's own turns were already given up on for them. */
+  private failures = 0;
+  private lost = false;
   private waiting: { resolve: () => void; reject: (e: Error) => void }[] = [];
 
   constructor(private o: SharedChatOptions, root: string, private host: BotChatHost) {
@@ -65,12 +68,11 @@ export class BotChatConnection implements BotChatHandle {
 
   private async loop() {
     const backoff = this.o.backoff ?? DEFAULT_BACKOFF;
-    let failures = 0, lost = false;
     while (!this.closed) {
       if (this.bg && !this.ownBusy()) { await this.sleep(60_000); continue; }
       try {
         const sock = await this.connect();
-        failures = 0; lost = false;
+        this.failures = 0; this.lost = false;
         await new Promise<void>((r) => { sock.onClose = () => r(); if (sock.closed) r(); });
       } catch (e) {
         this.sock?.close(); // a half-attached socket is never reused
@@ -83,11 +85,11 @@ export class BotChatConnection implements BotChatHandle {
           this.host.dispatch({ type: "refused", reason: e.reason, message: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the Bot Chat (${e.reason}).` });
           return;
         }
-        failures++;
-        if (!this.bg && !lost && failures >= backoff.length && this.ownBusy()) {
+        this.failures++;
+        if (!this.bg && !this.lost && this.failures >= backoff.length && this.ownBusy()) {
           // The phone's own turns can't wait any longer: they fail as connection_lost (Retry reuses the
           // key, so Hermes keeps one admission). The connection itself keeps trying while it's open.
-          lost = true; this.outbox = [];
+          this.lost = true; this.outbox = [];
           this.host.dispatch({ type: "lost", error: `Couldn't reach Hermes through the bridge (${(e as Error)?.message ?? e}).` });
         }
       }
@@ -95,7 +97,7 @@ export class BotChatConnection implements BotChatHandle {
       if (this.closed) return;
       if (!this.bg) this.host.dispatch({ type: "status", status: "reconnecting" });
       if (this.bg && !this.ownBusy()) continue;
-      await this.sleep(backoff[Math.min(Math.max(failures - 1, 0), backoff.length - 1)]);
+      await this.sleep(backoff[Math.min(Math.max(this.failures - 1, 0), backoff.length - 1)]);
     }
   }
 
@@ -135,12 +137,11 @@ export class BotChatConnection implements BotChatHandle {
     const live = held; held = null;
     for (const ev of live) this.event(ev);
     for (const w of this.waiting.splice(0)) w.resolve();
-    if (again) {
-      // The phone's own turns that may have ended unseen: their receipts say how (never resubmitted).
-      for (const adm of ownRunning(this.host.chat()))
-        void sock.request<any>("prompt.receipt", { session_id: this.ids.tip, admission_id: adm, include_result: true })
-          .then((rc) => this.host.dispatch({ type: "receipt", admissionId: adm, receipt: rc }), () => {});
-    }
+    // The phone's own turns that may have ended unseen (running, or given up on as connection_lost):
+    // their receipts say how. Never resubmitted.
+    for (const adm of ownUnsettled(this.host.chat()))
+      void sock.request<any>("prompt.receipt", { session_id: this.ids.tip, admission_id: adm, include_result: true })
+        .then((rc) => this.host.dispatch({ type: "receipt", admissionId: adm, receipt: rc }), () => {});
     this.flush();
     return sock;
   }
@@ -184,6 +185,8 @@ export class BotChatConnection implements BotChatHandle {
     // Marked before sending: its pending row or its first frames may arrive before the receipt.
     this.host.dispatch({ type: "submit", turnId, key });
     if (this.closed) { this.host.dispatch({ type: "submitFailed", turnId, code: "closed", error: "The Bot Chat connection is closed; reopen the chat and try again." }); return; }
+    // Each send gets the whole retry budget, even during an outage that already gave up on an earlier one.
+    if (!this.live) { this.failures = 0; this.lost = false; }
     this.outbox.push({ turnId, text: input, key, inFlight: false });
     this.wake?.();
     this.flush();
