@@ -23,8 +23,22 @@ function waitingPrompts(turns: Turn[]): string[] {
   return out;
 }
 
+/** Mirrored replies the chat still shows as running that aren't in `running` (the admissions a fresh
+ *  attach found running): they ended while no mirror was watching. */
+export function staleMirrored(turns: Turn[], running: string[]): string[] {
+  const out = new Set<string>();
+  for (const t of turns)
+    if (t.role === "assistant" && t.mirrored && t.runId && t.status === "streaming" && !running.includes(t.runId)) out.add(t.runId);
+  return [...out];
+}
+
 export function applyMirror(turns: Turn[], ev: MirrorEvent, freshId: () => string, at = Date.now()): Turn[] {
   if (ev.type === "resync" || ev.type === "refused") return turns; // app-state handles both itself
+  if (ev.type === "attached") {
+    // Ended while the phone wasn't watching: close them, so a history reload (which keeps only running
+    // mirrored turns) replaces them with the stored reply.
+    return staleMirrored(turns, ev.running).reduce((t, adm) => applyStream(t, replyId(adm), [{ type: "done", status: "completed" }], freshId, at), turns);
+  }
   if (ev.type === "actions") return applyStream(turns, replyId(ev.admissionId), ev.actions, freshId, at);
   // A turn already on screen (a replay or a re-attach shows it again) is the same turn.
   if (turns.some((t) => (t.role === "assistant" && t.runId === ev.admissionId) || t.id === replyId(ev.admissionId))) return turns;

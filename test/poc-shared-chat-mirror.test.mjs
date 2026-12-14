@@ -70,7 +70,8 @@ function gateway({ snapshot = {}, ring = [], since, refuse } = {}) {
   return g;
 }
 const client = (g, extra = {}) => new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: g.factory, backoff: [1, 1, 1], ...extra });
-const watch = (g) => { const events = []; const h = client(g).watch(BOT, (e) => events.push(e)); return { h, events }; };
+// `attached` (each fresh attach's running admissions) is kept apart: most tests follow the turn events.
+const watch = (g) => { const events = [], attached = []; const h = client(g).watch(BOT, (e) => (e.type === 'attached' ? attached : events).push(e)); return { h, events, attached }; };
 const kinds = (events) => events.map(e => e.type === 'actions' ? e.actions.map(a => a.type).join('+') : e.type);
 const text = (events, adm) => events.filter(e => e.type === 'actions' && e.admissionId === adm).flatMap(e => e.actions).filter(a => a.type === 'delta').map(a => a.text).join('');
 
@@ -111,7 +112,7 @@ test('approvals and clarifications of a Desktop turn reach the phone and are ans
 test("the phone's own turns are never mirrored, even when its pending row arrives before the submit returns", async () => {
   const g = gateway();
   const c = client(g);
-  const { h, events } = (() => { const events = []; return { h: c.watch(BOT, (e) => events.push(e)), events }; })();
+  const { h, events } = (() => { const events = []; return { h: c.watch(BOT, (e) => e.type !== 'attached' && events.push(e)), events }; })();
   await pause();
   // The phone marks its submission as its own before sending it (as the CLI's mark_own does).
   c.streamTurn(BOT, 'from the phone', () => {}, { key: 'phone-key-1' });
@@ -278,6 +279,34 @@ test('when the gateway can no longer replay the gap, the app is told to reload h
   assert.ok(events.some(e => e.type === 'resync'));
   const done = events.filter(e => e.type === 'actions' && e.admissionId === 'adm-gap').flatMap(e => e.actions).filter(a => a.type === 'done');
   assert.equal(done.length, 1, 'the half-shown turn is closed; its text comes from history');
+  h.close();
+});
+
+test('after an unreplayable gap, a turn still running gets the approvals asked meanwhile and loses those answered elsewhere', async () => {
+  const g = gateway({ since: () => ({ events: [], snapshot_required: true, truncated: true, replay_epoch: 'e2', latest_seq: 50 }) });
+  const { h, events } = watch(g);
+  await pause();
+  g.foreignTurn('adm-long', 'deploy', { frames: ['start', 'delta:A', 'approval:p-1'] });
+  await pause();
+  const row = { admission_id: 'adm-long', input_id: 'desk-adm-long', text: 'deploy', status: 'started', execution_generation: 6, client: DESKTOP };
+  // While the phone was away: p-1 was answered on Desktop, and the turn asked for p-2.
+  g.state.snapshot = { ...g.state.snapshot, running: true, pending: [row],
+    prompts: [{ kind: 'approval', prompt_id: 'p-2', execution_generation: 6, command: 'make deploy', choices: ['once', 'deny'] }] };
+  g.sockets[0].drop();
+  await pause(40);
+  const acts = events.filter(e => e.type === 'actions' && e.admissionId === 'adm-long').flatMap(e => e.actions);
+  assert.deepEqual(acts.filter(a => a.type === 'approval').map(a => a.approval.requestId), ['p-1', 'p-2']);
+  assert.deepEqual(acts.filter(a => a.type === 'settled').map(a => a.requestId), ['p-1']);
+  assert.ok(!acts.some(a => a.type === 'done'), 'the turn is still running');
+  h.close();
+});
+
+test('every fresh attach names the running admissions, so the app can end replies left running by a closed mirror', async () => {
+  const g = gateway({ snapshot: { running: true, pending: [{ admission_id: 'adm-now', input_id: 'desk-1', text: 'q', status: 'started', execution_generation: 6, client: DESKTOP },
+    { admission_id: 'adm-old', input_id: 'desk-0', text: 'p', status: 'completed', execution_generation: 5, client: DESKTOP }] } });
+  const { h, attached } = watch(g);
+  await pause();
+  assert.deepEqual(attached, [{ type: 'attached', running: ['adm-now'] }]);
   h.close();
 });
 

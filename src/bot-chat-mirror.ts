@@ -26,6 +26,10 @@ export type MirrorEvent =
    *  is "" for an automation or hidden turn (no user bubble). */
   | { type: "turn"; admissionId: string; text: string; client: { name?: string; kind?: string } | null; inFlight: boolean }
   | { type: "actions"; admissionId: string; actions: TurnAction[] }
+  /** A fresh attach: the admissions running now. A mirrored reply the chat still shows as running that
+   *  isn't listed ended while no mirror was watching (the user left the chat): the app ends it and
+   *  reloads history. */
+  | { type: "attached"; running: string[] }
   /** The gateway can't replay what the phone missed: reload history (running turns continue). */
   | { type: "resync" }
   /** The bridge or Hermes refuses this Bot Chat for good (even after looking it up again): the mirror has
@@ -37,7 +41,7 @@ const BACKFILL = 400; // frames of the replay ring read for a turn already runni
 const HOLD_LIMIT = 256; // frames held for one admission until its pending row says whose it is
 const REMEMBERED = 512;
 
-type Shown = LiveTurn & { prompts: Set<string> };
+type Shown = LiveTurn & { prompts: Map<string, number> }; // open prompt id -> its execution generation
 
 export class BotChatMirror {
   private sock: GatewaySocket | null = null;
@@ -131,6 +135,7 @@ export class BotChatMirror {
       this.epoch = snap?.replay_epoch; this.lastSeq = Number(snap?.last_sequence ?? 0);
       const pending: any[] = Array.isArray(snap?.pending) ? snap.pending : [];
       const running = pending.filter((r) => r?.status === "started").map((r) => r.admission_id as string);
+      this.emit({ type: "attached", running });
       // A turn shown before the gap that is no longer running ended while the phone was away; its
       // text comes from the reloaded history.
       for (const adm of [...this.shown.keys()]) if (!running.includes(adm)) this.finish(adm, [{ type: "done", status: "completed" }]);
@@ -144,7 +149,9 @@ export class BotChatMirror {
   /** A turn already running at attach: its start, its frames so far from the replay ring, its open prompts. */
   private async inFlight(sock: GatewaySocket, adm: string, snap: any) {
     const row = this.rows.get(adm);
-    if (!row || this.shown.has(adm) || this.ended.has(adm) || GatewayChatClient.isOwn(adm, row.input_id)) return;
+    // Shown before a gap: the replay is gone, so the snapshot is the record of its open prompts.
+    if (this.shown.has(adm)) { this.syncPrompts(adm, snap); return; }
+    if (!row || this.ended.has(adm) || GatewayChatClient.isOwn(adm, row.input_id)) return;
     this.begin(adm, row, true, row.execution_generation);
     const r = await sock.request<any>("session.events.since", { session_id: this.sessionId, last_sequence: Math.max(0, this.lastSeq - BACKFILL), ...(this.epoch ? { replay_epoch: this.epoch } : {}) }).catch(() => null);
     if (r && !r.snapshot_required)
@@ -153,6 +160,22 @@ export class BotChatMirror {
     for (const p of Array.isArray(snap?.prompts) ? snap.prompts : [])
       if (p && p.execution_generation === row.execution_generation && typeof p.prompt_id === "string")
         this.apply(adm, { type: `${p.kind}.request`, payload: p, admission_id: adm, execution_generation: p.execution_generation });
+  }
+
+  /** Bring a shown turn's prompts in line with the snapshot: show the ones asked while the phone was
+   *  away, settle the ones answered elsewhere. */
+  private syncPrompts(adm: string, snap: any) {
+    const live = this.shown.get(adm);
+    if (!live) return;
+    const gen = live.generation ?? this.rows.get(adm)?.execution_generation;
+    const listed = new Set<string>();
+    for (const p of Array.isArray(snap?.prompts) ? snap.prompts : [])
+      if (p && typeof p.prompt_id === "string" && p.execution_generation === gen) {
+        listed.add(p.prompt_id);
+        this.apply(adm, { type: `${p.kind}.request`, payload: p, admission_id: adm, execution_generation: p.execution_generation });
+      }
+    const gone = [...live.prompts].filter(([id]) => !listed.has(id));
+    if (gone.length) this.apply(adm, { type: "approval.cancelled", payload: { request_ids: gone.map(([id]) => id) }, admission_id: adm, execution_generation: gone[0][1] });
   }
 
   private remember(rows: unknown) {
@@ -199,7 +222,7 @@ export class BotChatMirror {
   private begin(adm: string, row: any, inFlight: boolean, generation: unknown) {
     const text = row.automation || row.display_kind === "hidden" ? "" : String(row.text ?? "");
     const client = row.client && typeof row.client === "object" ? row.client : null;
-    const live: Shown = { sock: this.sock, sessionId: this.sessionId, rootId: this.ids.root, generation: typeof generation === "number" ? generation : undefined, holdQueue: false, prompts: new Set() };
+    const live: Shown = { sock: this.sock, sessionId: this.sessionId, rootId: this.ids.root, generation: typeof generation === "number" ? generation : undefined, holdQueue: false, prompts: new Map() };
     this.shown.set(adm, live);
     GatewayChatClient.registerLive(adm, live);
     this.emit({ type: "turn", admissionId: adm, text, client, inFlight });
@@ -210,9 +233,10 @@ export class BotChatMirror {
     if (!live) return;
     if (typeof ev.execution_generation === "number") live.generation = ev.execution_generation;
     const actions = gatewayActions(ev, adm).filter((a) => {
+      if (a.type === "settled") { live.prompts.delete(a.requestId); return true; }
       if (a.type !== "approval") return true;
       if (live.prompts.has(a.approval.requestId)) return false; // the ring and the snapshot both list it
-      live.prompts.add(a.approval.requestId);
+      live.prompts.set(a.approval.requestId, a.approval.generation);
       return true;
     });
     if (!actions.length) return;

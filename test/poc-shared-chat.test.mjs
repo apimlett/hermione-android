@@ -253,6 +253,27 @@ test('with a Cloudflare Access token configured, the socket and the bridge reads
   assert.ok(!('CF-Access-Client-Id' in plain.sockets[0].headers));
 });
 
+test('a submit whose receipt was lost is retried with the same key and shows the approval it asked for meanwhile', async () => {
+  let submits = 0;
+  const gw = fakeGateway((method, params, conn) => {
+    if (method === 'session.resume') return snapshot(submits ? { running: true, last_sequence: 7,
+      prompts: [{ kind: 'approval', prompt_id: 'p-5', execution_generation: 5, command: 'deploy', choices: ['once', 'deny'] }] } : {});
+    if (method === 'prompt.submit') {
+      if (!submits++) { conn.socket.drop(); return receipt(params.submission_id); } // admitted, but the receipt never arrives
+      return receipt(params.submission_id); // Hermes de-duplicates: the same admission, already waiting on approval
+    }
+    return {};
+  });
+  const actions = [];
+  client(gw).streamTurn(BOT, 'deploy', a => actions.push(a), { key: 'k11' });
+  await pause(60);
+  const submitted = gw.sent.filter(f => f.method === 'prompt.submit');
+  assert.deepEqual(submitted.map(f => f.params.submission_id), ['k11', 'k11']);
+  const approval = actions.find(a => a.type === 'approval');
+  assert.equal(approval?.approval.requestId, 'p-5', 'the open approval from the snapshot is shown');
+  assert.equal(approval.approval.runId, 'adm-k11');
+});
+
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {
   for (const [outcome, status, expect] of [['completed', 'terminal', 'completed'], [null, 'unknown', 'unknown']]) {
     const gw = fakeGateway((method, params, conn) => {

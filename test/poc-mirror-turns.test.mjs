@@ -65,6 +65,18 @@ test('reloaded history replaces finished mirrored turns and keeps the one still 
   assert.deepEqual(mergeHistory([...history], shown).map(x => x.id).slice(-2), ['mu-adm-2', 'm-adm-2']);
 });
 
+test('a mirrored reply left running when the chat closed is ended on the next attach, so history replaces it', () => {
+  let shown = applyMirror(history, turn('adm-1', 'first'), fresh);
+  shown = applyMirror(shown, acts('adm-1', { type: 'delta', text: 'half' }), fresh);
+  shown = applyMirror(shown, turn('adm-2', 'second'), fresh);
+  const attached = applyMirror(shown, { type: 'attached', running: ['adm-2'] }, fresh);
+  assert.equal(attached.find(x => x.id === 'm-adm-1').status, 'completed', 'not running any more');
+  assert.equal(attached.find(x => x.id === 'm-adm-2').status, 'streaming', 'still running: untouched');
+  const reloaded = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'whole reply', steps: [], status: 'completed' }];
+  assert.deepEqual(mergeHistory(reloaded, attached).map(x => x.id), ['h1', 'h2', 'h3', 'h4', 'mu-adm-2', 'm-adm-2']);
+  assert.equal(applyMirror(shown, { type: 'attached', running: ['adm-1', 'adm-2'] }, fresh), shown, 'nothing stale: unchanged');
+});
+
 test('the label names the surface the way the CLI does', () => {
   assert.equal(mirrorLabel({ kind: 'desktop' }), 'Desktop');
   assert.equal(mirrorLabel({ kind: 'webapp' }), 'Webapp');

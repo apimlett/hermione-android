@@ -14,7 +14,7 @@ import { LiveBackend } from "./live-backend";
 import * as Store from "./secure";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { loadTurns, toTurns } from "./history-turns";
-import { applyMirror, mergeHistory } from "./mirror-turns";
+import { applyMirror, mergeHistory, staleMirrored } from "./mirror-turns";
 import type { MirrorEvent, MirrorHandle } from "./bot-chat-mirror";
 import { splitFiles, withFiles } from "./files";
 import { skillDisplay } from "./slash";
@@ -214,6 +214,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (e.type === "resync") { flush(); void resyncChat(bot); return; }
+      if (e.type === "attached") {
+        // A mirrored reply left running when the chat was closed may have finished meanwhile: end it and
+        // let history show the stored reply.
+        flush();
+        if (!staleMirrored(chats()[bot.id]?.turns ?? [], e.running).length) return;
+        queue.push(e); flush(); void resyncChat(bot); return;
+      }
       if (e.type === "turn") { flush(); queue.push(e); flush(); if (e.text) setPreview((p) => ({ ...p, [bot.id]: plain(e.text) })); touch(bot.id); return; }
       for (const a of e.actions) {
         if (a.type === "approval" && a.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, `m-${e.admissionId}`, a.approval);

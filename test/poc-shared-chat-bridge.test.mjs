@@ -58,7 +58,8 @@ test("a turn sent from Desktop appears live on the phone through the relay, and 
   await new Promise((r) => setTimeout(r, 300)); // attached
   stack.stdin.write("foreign\n");
   await until(() => events.some((e) => e.type === "actions" && e.actions.some((a) => a.type === "approval")));
-  assert.deepEqual(events[0], { type: "turn", admissionId: "adm-desktop-1", text: "hello from the desktop", client: { name: "hermes-desktop", kind: "desktop" }, inFlight: false });
+  assert.deepEqual(events.find((e) => e.type === "attached"), { type: "attached", running: [] });
+  assert.deepEqual(events.find((e) => e.type === "turn"), { type: "turn", admissionId: "adm-desktop-1", text: "hello from the desktop", client: { name: "hermes-desktop", kind: "desktop" }, inFlight: false });
   const actions = events.filter((e) => e.type === "actions").flatMap((e) => e.actions);
   assert.equal(actions.filter((a) => a.type === "delta").map((a) => a.text).join(""), "Desktop");
   const { approval } = actions.find((a) => a.type === "approval");

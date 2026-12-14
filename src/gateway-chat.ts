@@ -322,6 +322,8 @@ export class GatewayChatClient implements ChatClient {
     let wake: (() => void) | null = null;
     let admission: string | undefined;
     let lastSeq = 0, epoch: string | undefined;
+    let submitted = false;
+    const submissionId = opts.key ?? `hm-${Date.now().toString(36)}`; // one per turn: a retry must reuse it
     const turn: LiveTurn = { sock: null, sessionId, rootId: sessionId, holdQueue: false };
     const promptsShown = new Map<string, number>();
     const emit = (a: TurnAction) => {
@@ -387,7 +389,9 @@ export class GatewayChatClient implements ChatClient {
       if (first) {
         epoch = snap.replay_epoch; lastSeq = Number(snap.last_sequence ?? 0);
         release();
-        const submissionId = opts.key ?? `hm-${Date.now().toString(36)}`;
+        // A retry after the socket dropped before the receipt: Hermes may already have admitted it.
+        const resubmit = submitted;
+        submitted = true;
         GatewayChatClient.markOwnInput(submissionId); // before sending: its pending row may arrive first
         const r = await sock.request<any>("prompt.submit", { session_id: turn.sessionId, text: input as string, submission_id: submissionId });
         admission = r.admission_id;
@@ -397,6 +401,9 @@ export class GatewayChatClient implements ChatClient {
         GatewayChatClient.live.set(admission!, turn);
         const early_ = early ?? []; early = null;
         for (const ev of early_) handle(ev);
+        // A retried submit lands on the admission Hermes already holds (same submission_id), which may
+        // have asked for approval meanwhile: this attach's snapshot is the only record of that.
+        if (resubmit && turn.generation !== undefined && !ended) restorePrompts(snap);
         for (const a of outcomeAction(r)) emit(a);
         if (ended) finish();
         return sock;
