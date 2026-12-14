@@ -121,6 +121,13 @@ test('a history reload keeps phone-only notes and failed or cancelled replies it
   assert.deepEqual(merged.map(x => x.id), ['h1', 'h2', 'h3', 'm-adm-f', 'a-local']);
 });
 
+test('a failed phone turn Hermes never stored keeps its own message too', () => {
+  const mine = { id: 'u9', role: 'user', text: 'look', imageCount: 1 };
+  const failed = { id: 'a9', role: 'assistant', text: '', steps: [], status: 'failed', errorCode: 'attachments_unsupported', prompt: 'look' };
+  const merged = mergeHistory(history, [...history, mine, failed]);
+  assert.deepEqual(merged.map(x => x.id), ['h1', 'h2', 'u9', 'a9']);
+});
+
 test("a phone reply's stream never spills into a mirrored reply opened after it", () => {
   const phone = { id: 'a1', role: 'assistant', text: 'mine', steps: [], status: 'streaming', runId: 'adm-p' };
   const mirrored = { id: 'm-adm-x', role: 'assistant', text: '', steps: [], status: 'streaming', runId: 'adm-x', mirrored: true };

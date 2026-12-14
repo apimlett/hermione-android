@@ -153,6 +153,26 @@ test('Stop is a session.interrupt of the running generation, and the turn ends w
   assert.deepEqual(actions.at(-1), { type: 'done', status: 'cancelled' });
 });
 
+test('Stop or Steer of a turn the phone no longer watches never hits the turn running now', async () => {
+  for (const status of ['terminal', 'started']) {
+    const gw = fakeGateway((method, params) => {
+      if (method === 'session.resume') return snapshot({ running: true, execution_generation: 9 }); // Desktop's turn B runs now
+      if (method === 'prompt.receipt') return receipt('A', { status, execution_generation: 7, outcome: status === 'terminal' ? 'completed' : null });
+      if (method === 'session.interrupt') return { execution_generation: params.execution_generation };
+      return {};
+    });
+    const c = client(gw);
+    if (status === 'terminal') {
+      await assert.rejects(c.stop('adm-A'), /already ended/);
+      await assert.rejects(c.steer('adm-A', 'more'), /already ended/);
+      assert.ok(!gw.sent.some(f => f.method === 'session.interrupt' || f.method === 'session.steer'), 'nothing sent to turn B');
+    } else {
+      await c.stop('adm-A');
+      assert.equal(gw.sent.find(f => f.method === 'session.interrupt').params.execution_generation, 7, "the admission's own generation");
+    }
+  }
+});
+
 test('a dropped socket reconnects, replays missed events once, and restores open prompts', async () => {
   let connects = 0;
   const gw = fakeGateway((method, params, conn) => {

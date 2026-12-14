@@ -298,6 +298,23 @@ test('a Bot Chat replaced on the server is looked up again; one still refused st
   assert.equal(g2.sockets[0].readyState, 3);
 });
 
+test('a final refusal ends the mirrored replies it was showing, so none is left spinning', async () => {
+  let refuse = false;
+  const g = gateway({ refuse: (method) => refuse && method === 'session.resume' ? 'not_bot_chat' : null });
+  const events = [];
+  client(g, { resolve: async () => BOT }).watch(BOT, (e) => events.push(e));
+  await pause();
+  g.foreignTurn('adm-live', 'long job', { frames: ['start', 'delta:Work'] });
+  await pause();
+  refuse = true;
+  g.sockets[0].drop();
+  await pause(60);
+  const doneAt = events.findIndex(e => e.type === 'actions' && e.admissionId === 'adm-live' && e.actions.some(a => a.type === 'done'));
+  const refusedAt = events.findIndex(e => e.type === 'refused');
+  assert.ok(refusedAt > -1);
+  assert.ok(doneAt > -1 && doneAt < refusedAt, 'the reply ends before the refusal note');
+});
+
 test('when the gateway can no longer replay the gap, the app is told to reload history', async () => {
   const g = gateway({ since: () => ({ events: [], snapshot_required: true, truncated: true, replay_epoch: 'e2', latest_seq: 50 }) });
   const { h, events } = watch(g);

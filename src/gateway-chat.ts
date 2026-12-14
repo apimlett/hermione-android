@@ -289,13 +289,23 @@ export class GatewayChatClient implements ChatClient {
   }
 
   /** The socket of a live turn, or a short-lived attach for an answer that outlived it. */
-  private async withTurn<T>(runId: string, fn: (sock: GatewaySocket, t: LiveTurn) => Promise<T>): Promise<T> {
+  /** `ofRun`: `fn` acts on the run's own generation (Stop, Steer). Unwatched, the snapshot's generation
+   *  is whatever runs now, maybe another turn: the run's receipt names its own, or says it ended. */
+  private async withTurn<T>(runId: string, fn: (sock: GatewaySocket, t: LiveTurn) => Promise<T>, ofRun = false): Promise<T> {
     const t = GatewayChatClient.live.get(runId);
     if (t?.sock && !t.sock.closed) return fn(t.sock, t);
     const root = t?.rootId ?? t?.sessionId;
     const { sock, snap, ids } = await this.attach(root ? { root, tip: root } : null);
-    try { return await fn(sock, { sock, sessionId: ids?.tip ?? snap.session_id, rootId: ids?.root, generation: t?.generation ?? snap.execution_generation, holdQueue: "queue_held" in (snap ?? {}) }); }
-    finally { sock.close(); }
+    try {
+      const sessionId = ids?.tip ?? snap.session_id;
+      let generation: number | undefined = t?.generation ?? (ofRun ? undefined : snap.execution_generation);
+      if (ofRun && generation === undefined) {
+        const rc = await sock.request<any>("prompt.receipt", { session_id: sessionId, admission_id: runId });
+        if (rc?.status !== "started" || typeof rc.execution_generation !== "number") throw new Error("This turn already ended.");
+        generation = rc.execution_generation;
+      }
+      return await fn(sock, { sock, sessionId, rootId: ids?.root, generation, holdQueue: "queue_held" in (snap ?? {}) });
+    } finally { sock.close(); }
   }
 
   approve(runId: string, requestId: string, executionGeneration: number, choice: ApprovalChoice) {
@@ -311,13 +321,13 @@ export class GatewayChatClient implements ChatClient {
     return this.withTurn(runId, (sock, t) => {
       if (t.generation === undefined) throw new Error("The turn hasn't started yet.");
       return sock.request("session.interrupt", { session_id: t.sessionId, execution_generation: t.generation, ...(t.holdQueue ? { hold_queue: true } : {}) });
-    });
+    }, true);
   }
   async steer(runId: string, text: string) {
     const ack: any = await this.withTurn(runId, (sock, t) => {
       if (t.generation === undefined) throw new Error("The turn hasn't started yet.");
       return sock.request("session.steer", { session_id: t.sessionId, execution_generation: t.generation, text });
-    });
+    }, true);
     if (ack?.status === "rejected") throw new Error("Hermes didn't take the addition; send it as a new message.");
   }
 

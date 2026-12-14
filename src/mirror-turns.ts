@@ -82,7 +82,10 @@ function keepUnstored(history: Turn[], shown: Turn[]): Turn[] {
   const keep = (t: Turn) => !stored.has(t.id) && ((t as { local?: boolean }).local || (t.role === "assistant" && (t.status === "failed" || t.status === "cancelled")));
   const out = [...history];
   let pending: Turn[] = [];
-  for (const t of shown) {
+  for (const [i, t] of shown.entries()) {
+    // A failed phone turn Hermes never stored (refused before admission) keeps its own message.
+    const next = shown[i + 1];
+    if (t.role === "user" && !stored.has(t.id) && !(t as { mirrorOf?: string }).mirrorOf && next && keep(next) && next.role === "assistant") { pending.push(t); continue; }
     if (stored.has(t.id)) {
       if (pending.length) { out.splice(out.findIndex((x) => x.id === t.id), 0, ...pending); pending = []; }
       continue;

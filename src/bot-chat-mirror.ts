@@ -101,7 +101,9 @@ export class BotChatMirror {
         this.sock?.close();
         if (e instanceof GatewayRpcError && !this.closed) {
           // A refusal, not a dropped connection (a stale id was already looked up again in
-          // attachBotChat): retrying would repeat it forever, so stop and say why.
+          // attachBotChat): retrying would repeat it forever, so stop and say why. Replies it was
+          // showing end first: nothing will finish them now (history has their stored form).
+          for (const adm of [...this.shown.keys()]) this.finish(adm, [{ type: "done", status: "completed" }]);
           this.stop();
           this.emit({ type: "refused", reason: e.reason, message: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the Bot Chat (${e.reason}).` });
           return;
