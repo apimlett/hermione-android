@@ -492,3 +492,23 @@ test('each outcome Hermes ends an admission with shows as what it is, from a rec
     if (status === 'unknown') assert.equal(c.find('a1').errorCode, 'unknown_execution', 'never retried blindly');
   }
 });
+
+test('a reply whose end comes from a receipt after a history reload already stored it shows once', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'long task');
+  c.on({ type: 'lost', error: 'gone' });
+  // Retry (same key) of a turn Hermes finished meanwhile; the re-attach can't replay, so history is read too.
+  c.state = { ...c.state, turns: c.state.turns.map(t => t.id === 'a1' ? { id: 'a1', role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'long task', key: 'k1' } : t) };
+  c.on({ type: 'submit', turnId: 'a1', key: 'k1' });
+  c.attach({}, { gap: true });
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'terminal', outcome: 'completed' } });
+  const stored = [...history, { id: 'h3', role: 'user', text: 'long task' }, { id: 'h4', role: 'assistant', text: 'finished while away', steps: [], status: 'completed' }];
+  c.on({ type: 'history', turns: stored }); // lands before the receipt
+  const before = c.effects.length;
+  c.on({ type: 'receipt', admissionId: 'adm-p', receipt: { admission_id: 'adm-p', status: 'terminal', outcome: 'completed', result: { final_response: 'finished while away' } } });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'h4'], 'once, in its stored form');
+  assert.equal(c.state.busy, false);
+  assert.deepEqual(c.effects.slice(before).map(e => [e.type, e.turnId, e.status, e.text]), [['done', 'a1', 'completed', 'finished while away']], 'it still ends (preview, notification)');
+  c.on({ type: 'history', turns: stored });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'h4'], 'stable');
+});

@@ -387,8 +387,32 @@ class Draft {
     if (typeof receipt?.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
     const settles = this.running(adm);
     this.apply(adm, receiptActions(receipt));
+    if (!settles || this.running(adm) || receipt?.status !== "terminal") return;
+    // Its end learned late: a history reload read while it still ran here may already show it stored.
+    if (this.shownStored(adm)) return;
     // Completed with no stored result (none saved, or no longer kept): its reply is in history.
-    if (settles && receipt?.status === "terminal" && receipt.outcome === "completed" && !receipt.result) this.effects.push({ type: "loadHistory" });
+    if (receipt.outcome === "completed" && !receipt.result) this.effects.push({ type: "loadHistory" });
+  }
+  /** A finished reply whose stored form the chat already shows (its prompt answered, after the prompt and
+   *  before the reply, with the same text, or with anything when it has none) gives way to it. */
+  private shownStored(adm: string): boolean {
+    const at = this.turns.findIndex((t) => isA(t) && t.runId === adm);
+    const head = this.turns[at] as AssistantTurn | undefined;
+    const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
+    const prompt = head?.prompt?.trim();
+    if (!head || !last || last.status !== "completed" || !prompt) return false;
+    let p = at - 1;
+    while (p >= 0 && !(this.turns[p].role === "user" && textOf(this.turns[p]) === prompt)) p--;
+    if (p < 0) return false;
+    const text = textOf(last);
+    for (let j = p + 1; j < at && this.turns[j].role !== "user"; j++) {
+      const s = this.turns[j];
+      if (isA(s) && !s.runId && !s.local && s.status === "completed" && (!text || textOf(s) === text)) {
+        this.turns = this.turns.filter((t) => !(isA(t) && t.runId === adm));
+        return true;
+      }
+    }
+    return false;
   }
   status(status: ConnStatus) {
     this.sync.conn = status;
