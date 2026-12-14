@@ -117,14 +117,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // The shared Bot Chat (docs/prd/shared-conversation.md, "Sync model v2"): one gateway connection per open
   // chat sends the phone's turns and mirrors every other surface's; chat-sync's reducer is the only thing
   // that turns its events into the chat. A connection stays while the chat is open, while the phone's own
-  // turn runs, or while a control (an answer, Stop, Steer) needs it.
-  const conns = useRef<Record<string, BotChatHandle>>({});
-  const opening = useRef<Record<string, Promise<BotChatHandle | null>>>({});
+  // turn runs, or while a control (an answer, Stop, Steer) needs it. Connections belong to the backend that
+  // opened them: a new backend (a settings save, the demo switch) starts with none, the old ones close, and
+  // one still opening then closes as it opens, never kept or reused.
+  const { conns, opening, replaced } = useMemo(() => ({ conns: { current: {} as Record<string, BotChatHandle> },
+    opening: { current: {} as Record<string, Promise<BotChatHandle | null>> }, replaced: { current: false } }), [backend]);
+  useEffect(() => {
+    replaced.current = false; // (re)mounted: this backend's connections are the live ones
+    return () => { replaced.current = true; for (const h of Object.values(conns.current)) h.close(); conns.current = {}; opening.current = {}; };
+  }, [conns, opening, replaced]);
   const holds = useRef<Record<string, number>>({});
   const closeIfIdle = useCallback((botId: string) => {
     const h = conns.current[botId];
     if (h && active.current !== botId && !chats()[botId]?.busy && !holds.current[botId]) { h.close(); delete conns.current[botId]; }
-  }, []);
+  }, [conns]);
   const syncShared = useCallback(async (bot: Bot) => {
     if (!backend) return;
     try {
@@ -143,7 +149,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (active.current !== bot.id) setUnread((u) => ({ ...u, [bot.id]: (u[bot.id] ?? 0) + 1 }));
     // A connection kept only for this turn closes now; in the background an idle one pauses.
     setTimeout(() => { closeIfIdle(bot.id); if (!appActive.current) conns.current[bot.id]?.background(true); }, 0);
-  }, [cheer, closeIfIdle]);
+  }, [cheer, closeIfIdle, conns]);
   const sharedEffect = (bot: Bot, e: SyncEffect) => {
     switch (e.type) {
       case "loadHistory": void syncShared(bot); return;
@@ -179,14 +185,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       opened.then((h) => {
         if (opening.current[bot.id] === opened) delete opening.current[bot.id];
         if (!h) return;
+        if (replaced.current) { h.close(); return; } // opened for a backend that has since been replaced
         conns.current[bot.id] = h;
         if (!appActive.current) h.background(true);
         closeIfIdle(bot.id); // left meanwhile, and nothing else needs it
       }, () => { if (opening.current[bot.id] === opened) delete opening.current[bot.id]; });
     }
     const h = await p;
+    if (replaced.current) throw new Error("The server settings changed while the chat was connecting; try again.");
     return h ? conns.current[bot.id] ?? null : null;
-  }, [backend, closeIfIdle]);
+  }, [backend, conns, opening, replaced, closeIfIdle]);
   /** Turn controls on the shared chat's connection, or the API-server client; the connection is held open meanwhile. */
   const controls = useCallback(async <T,>(bot: Bot, f: (c: Pick<ChatClient, "approve" | "clarify" | "stop" | "steer">) => Promise<T>): Promise<T> => {
     // Sent at once when the client is already known (an open connection, or no shared chat at all).
@@ -195,7 +203,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try { const h = await openShared(bot); return await f(h ?? backend.chat(bot)); }
     finally { holds.current[bot.id]--; closeIfIdle(bot.id); }
   }, [backend, openShared, closeIfIdle]);
-  useEffect(() => () => { for (const [id, h] of Object.entries(conns.current)) { h.close(); delete conns.current[id]; } }, [backend]);
   const runTurn = useCallback(async (bot: Bot, aid: string) => {
     if (!backend) return;
     const turnOf = () => chats()[bot.id]?.turns.find((t): t is AssistantTurn => t.id === aid && t.role === "assistant");
@@ -267,7 +274,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const pending = opening.current[bot.id] as Promise<BotChatHandle | null> | undefined;
     const shared = conns.current[bot.id] ?? (pending ? await pending.catch(() => null) : null);
     return shared ? syncShared(bot) : syncChatState({ backend, bot, chats, patchChat, setPreview, touch });
-  }, [backend, patchChat, syncShared]);
+  }, [backend, patchChat, syncShared, conns, opening]);
   useEffect(() => {
     const sub = AppState.addEventListener?.("change", (st) => {
       const was = appActive.current; appActive.current = st === "active";
@@ -280,7 +287,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (bot && !conns.current[bot.id]) void syncChat(bot);
     });
     return () => sub?.remove();
-  }, [bots, syncChat]);
+  }, [bots, syncChat, conns]);
   const awaitQueuedReply = useCallback((bot: Bot, aid: string) => waitForQueuedReply({ backend, bot, aid, chats, patchTurn, setPreview, cheer }), [backend, patchTurn, cheer]);
   const stop = useCallback(async (bot: Bot) => {
     const running = chats()[bot.id]?.turns.slice().reverse().find((t): t is AssistantTurn => t.role === "assistant" && t.status === "streaming" && !t.note);
@@ -335,7 +342,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await loadChat(bot, true); }, [backend, loadChat]);
   const runCommand = useCallback(async (bot: Bot, command: string, profileWide: boolean) => { if (!backend?.runCommand) throw new CommandError({ kind: "no_bridge" }); const sid = chats()[bot.id]?.sessionId ?? (await backend.botChatSession(bot)); return backend.runCommand(bot, sid, command, profileWide); }, [backend]);
   const commandReply = useCallback((bot: Bot, typed: string, answer: string) => { const at = Date.now(); patchChat(bot.id, (c) => ({ ...c, turns: [...c.turns, { id: nextId("u"), role: "user", text: typed, at, local: true }, { ...initialTurn(nextId("a")), text: answer, status: "completed", at, local: true }] })); touch(bot.id, at); }, [patchChat]);
-  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); Object.keys(conns.current).forEach(closeIfIdle); const b = id ? bots.find((x) => x.id === id) : undefined; if (b) void openShared(b).catch(() => {}); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary, openShared, closeIfIdle]);
+  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); Object.keys(conns.current).forEach(closeIfIdle); const b = id ? bots.find((x) => x.id === id) : undefined; if (b) void openShared(b).catch(() => {}); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary, openShared, closeIfIdle, conns]);
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }
 export { parseMessages } from "./chat-model";

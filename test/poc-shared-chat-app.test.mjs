@@ -221,3 +221,69 @@ test('a send made before the first history load arrives still gets the scrollbac
   assert.deepEqual(ids.slice(0, 2), ['hb1:1', 'hb1:2']);
   assert.ok(a.chats().b1.turns.some(t => t.text === 'early'));
 });
+
+/** React hooks that keep their state across renders and run changed effects with their cleanups (as React
+ *  does on a re-render): the app can be rendered, given a new config (a settings save) and rendered again. */
+function hookRuntime(seed) {
+  const slots = [], pending = [];
+  let k = 0, s = 0;
+  const same = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => Object.is(x, b[i]));
+  const react = {
+    useState: (init) => { const i = k++, j = s++; if (Object.hasOwn(seed, j)) slots[i] = seed[j]; else if (!(i in slots)) slots[i] = init; return [slots[i], () => {}]; },
+    useRef: (v) => { const i = k++; if (!(i in slots)) slots[i] = { current: v }; return slots[i]; },
+    useMemo: (f, deps) => { const i = k++; if (!slots[i] || !same(slots[i].deps, deps)) slots[i] = { v: f(), deps }; return slots[i].v; },
+    useCallback: (f, deps) => react.useMemo(() => f, deps),
+    useEffect: (f, deps) => { const i = k++; const prev = slots[i]; if (prev && same(prev.deps, deps)) return; pending.push({ i, f, deps, cleanup: prev?.cleanup }); },
+  };
+  const render = (fn) => {
+    k = 0; s = 0;
+    const out = fn();
+    const run = pending.splice(0);
+    for (const e of run) e.cleanup?.();
+    for (const e of run) slots[e.i] = { deps: e.deps, cleanup: e.f() };
+    return out;
+  };
+  return { react, seed, render };
+}
+
+test('a backend change while a chat\'s connection is still opening: it is closed as it opens, never kept or used', async () => {
+  const opened = [];
+  const client = { streamTurn: () => () => {}, messages: async () => ({ messages: [] }) };
+  const backend = (name, ready) => ({ name, chat: () => client, botChatSession: async () => 's1', listBots: async () => [bot],
+    openBotChat: async () => {
+      await ready;
+      const h = { name, calls: [], closed: false, close() { h.closed = true; } };
+      for (const m of ['send', 'approve', 'clarify', 'stop', 'steer', 'background']) h[m] = (...a) => { h.calls.push([m, ...a]); return m === 'send' ? undefined : Promise.resolve({}); };
+      opened.push(h);
+      return h;
+    } });
+  let release; const slow = new Promise(r => { release = r; });
+  const A = backend('A', slow), B = backend('B', null);
+  let chats = {};
+  const noop = () => {};
+  const hooks = { live: { get: () => ({ chats }) }, EMPTY: { turns: [], busy: false }, setChats: f => { chats = f(chats); }, setPreview: noop, setUnread: noop, setHappy: noop, setReactions: noop,
+    touch: noop, nextId: (() => { let i = 0; return (p = 'a') => `${p}${++i}`; })(), raf: f => f(), retryReason: () => null, plain: s => s, syncChatState: async () => {}, AppCtx: { Provider: 'Provider' } };
+  // useState order in AppProvider: ready, config, demo, bots, ...; the config names its backend.
+  const rt = hookRuntime({ 1: { backend: A }, 3: [bot] });
+  const jsx = (type, props) => ({ type, props });
+  const module = load('src/app-state.tsx', {
+    react: rt.react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-native': { AppState: {} },
+    './backend': {}, './chat-tools': { buildInput: x => x, runningTurn: () => undefined, canSteer: () => false }, './notify': { notifyApproval: noop, dismissApproval: noop, notifyDone: noop }, './chat-model': model,
+    './run-stream': { newRunKey: () => 'key' }, './ui/haptics': { doneHaptic: noop }, './config': { loadConfig: async () => null },
+    './demo-backend': { DemoBackend: class {} }, './live-backend': { LiveBackend: class { constructor(cfg) { return cfg.backend; } } },
+    './secure': { getItem: async () => null }, './notices': {}, './history-turns': historyTurns, './chat-sync': chatSync, './files': {}, './slash': {}, './app-state-hooks': hooks,
+  });
+  const render = () => rt.render(() => module.AppProvider({ children: null }).props.value);
+  const before = render();
+  before.setActive(bot.id); // the chat opens; its connection is still opening on backend A
+  await pause();
+  rt.seed[1] = { backend: B }; // Settings saved: a new backend
+  const after = render();
+  release(); // A's connection opens only now
+  await pause();
+  const hA = opened.find(h => h.name === 'A');
+  assert.equal(hA?.closed, true, 'closed as it opens');
+  await after.send(bot, 'hi');
+  assert.deepEqual(hA.calls.filter(c => c[0] === 'send'), [], 'never used');
+  assert.ok(opened.some(h => h.name === 'B' && h.calls.some(c => c[0] === 'send')), 'the send goes over the new backend\'s connection');
+});
