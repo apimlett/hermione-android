@@ -18,6 +18,13 @@ function refuseOnce(match, reason, then = () => undefined) {
   };
 }
 const only = (name) => (method) => method === name;
+/** Waits until `ok()` holds: fake-socket timing stretches when the machine is busy. */
+async function until(ok, ms = 3000) {
+  const end = Date.now() + ms;
+  while (!ok()) { if (Date.now() > end) throw new Error(`timed out waiting for: ${ok}`); await pause(2); }
+}
+const live = (c) => () => c.state.sync?.conn === 'live';
+const sent = (g, method) => g.sent.filter(f => f.method === method).length;
 
 // Every kind of request the connection makes to Hermes, each refused once.
 const KINDS = [
@@ -26,7 +33,7 @@ const KINDS = [
       const g = gateway({ answer: refuseOnce(only('prompt.submit'), reason) });
       const c = open(g);
       c.send('hello', 'k1');
-      await pause(80);
+      await until(() => c.turn('a-k1').runId === 'adm-k1');
       return { g, c };
     },
     check({ c }) { assert.deepEqual([c.turn('a-k1').status, c.turn('a-k1').runId], ['streaming', 'adm-k1'], 'admitted under its key'); } },
@@ -40,7 +47,7 @@ const KINDS = [
       }) });
       const c = open(g);
       c.send('long task', 'k2');
-      await pause(100);
+      await until(() => c.turn('a-k2').status === 'completed');
       return { g, c };
     },
     check({ c }) {
@@ -51,9 +58,9 @@ const KINDS = [
     async run(reason) {
       const g = gateway({ answer: refuseOnce(only('approval.respond'), reason) });
       const c = open(g);
-      await pause();
+      await until(live(c));
       g.foreignTurn('adm-d', 'clean up', { frames: ['start', 'approval:p-9'] });
-      await pause();
+      await until(() => c.turn('m-adm-d')?.approval);
       const result = await c.conn.approve('adm-d', 'p-9', 6, 'once');
       return { g, c, result };
     },
@@ -62,10 +69,10 @@ const KINDS = [
     async run(reason) {
       const g = gateway({ answer: refuseOnce(only('clarify.respond'), reason) });
       const c = open(g);
-      await pause();
+      await until(live(c));
       g.foreignTurn('adm-d', 'tidy up', { frames: ['start'] });
       g.publish('clarify.request', { kind: 'clarify', prompt_id: 'q-1', execution_generation: 6, question: 'Which folder?', choices: ['a', 'b'] }, { admission_id: 'adm-d', execution_generation: 6 });
-      await pause();
+      await until(() => c.reply('adm-d').some(t => t.approval));
       const result = await c.conn.clarify('adm-d', 'q-1', 6, 'a');
       return { g, c, result };
     },
@@ -77,7 +84,7 @@ const KINDS = [
       }) });
       const c = open(g);
       c.send('long job', 'k5');
-      await pause(40);
+      await until(() => c.state.sync?.gens?.['adm-k5'] === 5);
       const result = await c.conn.stop('adm-k5');
       return { g, c, result };
     },
@@ -89,7 +96,7 @@ const KINDS = [
       }) });
       const c = open(g);
       c.send('long job', 'k6');
-      await pause(40);
+      await until(() => c.state.sync?.gens?.['adm-k6'] === 5);
       await c.conn.steer('adm-k6', 'also check the logs');
       return { g, c };
     },
@@ -100,7 +107,7 @@ const KINDS = [
       const g = gateway({ snapshot: { running: true, execution_generation: 9 }, answer: refuseOnce(only('prompt.receipt'), reason,
         (method) => method === 'prompt.receipt' ? receipt('A', { execution_generation: 7 }) : undefined) });
       const c = open(g);
-      await pause();
+      await until(live(c));
       await c.conn.stop('adm-A');
       return { g, c };
     },
@@ -109,7 +116,7 @@ const KINDS = [
     async run(reason) {
       const g = gateway({ answer: refuseOnce(only('client.capabilities'), reason) });
       const c = open(g);
-      await pause(60);
+      await until(() => live(c)() && sent(g, 'client.capabilities') >= 2);
       return { g, c };
     },
     check({ c }) { assert.equal(c.state.sync.conn, 'live'); } },
@@ -117,7 +124,7 @@ const KINDS = [
     async run(reason) {
       const g = gateway({ answer: refuseOnce(only('ping'), reason) });
       const c = open(g, { probeMs: 10 });
-      await pause(80);
+      await until(() => live(c)() && sent(g, 'ping') >= 2);
       return { g, c };
     },
     check({ c }) { assert.equal(c.state.sync.conn, 'live'); } },
@@ -160,7 +167,7 @@ test('the first outcome request after a reconnect is refused runtime_draining (H
     } });
   const c = open(g);
   c.send('long task', 'k30');
-  await pause(100);
+  await until(() => c.turn('a-k30').status === 'completed');
   try {
     assert.deepEqual([c.turn('a-k30').status, c.turn('a-k30').text], ['completed', 'Finished on the successor']);
     assert.equal(c.state.busy, false, 'the chat is free: no turn left spinning, Retry and new sends work');
@@ -180,7 +187,7 @@ test("a same-key Retry of a turn Hermes already finished: its outcome request, r
   const c = open(g);
   c.state = { ...c.state, turns: [{ id: 'u-k31', role: 'user', text: 'long task' }, { id: 'a-k31', role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'long task', key: 'k31' }] };
   c.conn.send('a-k31', 'long task', 'k31');
-  await pause(60);
+  await until(() => c.turn('a-k31').status === 'completed');
   try {
     assert.deepEqual([c.turn('a-k31').status, c.turn('a-k31').text], ['completed', 'done before the Retry']);
     assert.equal(g.sent.filter(f => f.method === 'prompt.receipt').length, 3);
@@ -196,22 +203,53 @@ test('an outcome Hermes keeps refusing past the retry budget gives the turn up f
   } });
   const c = open(g);
   c.send('long task', 'k32');
-  await pause(60);
+  await until(() => c.turn('a-k32').errorCode === 'connection_lost');
   try {
     assert.deepEqual([c.turn('a-k32').status, c.turn('a-k32').errorCode], ['failed', 'connection_lost'], 'not left spinning');
     assert.match(c.turn('a-k32').error, /restarting/);
     assert.equal(c.state.busy, false);
     assert.equal(g.sockets.length, 2, 'the healthy connection stays');
     draining = false;
-    await pause(60);
+    await until(() => c.turn('a-k32').status === 'completed');
     assert.deepEqual([c.turn('a-k32').status, c.turn('a-k32').text, c.turn('a-k32').errorCode], ['completed', 'finally', undefined], 'asked again until it settled');
+  } finally { c.conn.close(); }
+});
+
+test('an outcome given up on in the background is asked again when the app comes back, on the connection that stayed attached', async () => {
+  // Two of the phone's turns: A runs, B waits behind it, so the connection stays attached in the background.
+  let busy = false;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'prompt.submit' && params.submission_id === 'k40') { s.after = () => g.publish('message.start', {}, stamp('k40')); return receipt('k40'); }
+    if (method === 'prompt.submit') return receipt(params.submission_id, { status: 'queued', execution_generation: null });
+    if (method === 'prompt.receipt' && params.admission_id === 'adm-k40') return busy ? { error: 'storage_unavailable' } : receipt('k40', { status: 'terminal', outcome: 'completed', result: { final_response: 'A is done' } });
+    if (method === 'prompt.receipt') return receipt(params.admission_id.slice(4), { status: 'queued', execution_generation: null });
+  } });
+  const c = open(g);
+  c.send('task A', 'k40');
+  await until(() => c.turn('a-k40').runId === 'adm-k40');
+  c.send('task B', 'k41');
+  await until(() => c.turn('a-k41').runId === 'adm-k41');
+  c.conn.background(true);
+  busy = true;
+  g.sockets[0].drop(); // re-attached quietly in the background (the phone's turns need it); A's outcome isn't given
+  await until(() => c.turn('a-k40').errorCode === 'connection_lost');
+  try {
+    assert.deepEqual([c.turn('a-k40').status, c.turn('a-k40').errorCode], ['failed', 'connection_lost']);
+    assert.equal(c.turn('a-k41').status, 'streaming');
+    const sockets = g.sockets.length;
+    assert.equal(g.sockets.at(-1).readyState, 1, 'kept for B');
+    busy = false;
+    c.conn.background(false);
+    await until(() => c.turn('a-k40').status === 'completed');
+    assert.deepEqual([c.turn('a-k40').status, c.turn('a-k40').text], ['completed', 'A is done']);
+    assert.equal(g.sockets.length, sockets, 'asked on the connection that stayed, without a re-attach');
   } finally { c.conn.close(); }
 });
 
 test('an answer Hermes keeps refusing past the retry budget fails with a message saying Hermes is restarting', async () => {
   const g = gateway({ answer: (method) => method === 'approval.respond' ? { error: 'runtime_draining' } : undefined });
   const c = open(g);
-  await pause();
+  await until(live(c));
   try {
     await assert.rejects(c.conn.approve('adm-d', 'p-9', 6, 'once'), /restarting/);
     assert.equal(g.sent.filter(f => f.method === 'approval.respond').length, 3, 'one try per step of the backoff');
@@ -224,7 +262,7 @@ test('a send answered by a transient server error on a healthy connection is sen
   const g = gateway({ answer: (method) => method === 'prompt.submit' && fails-- > 0 ? { error: '__internal' } : undefined });
   const c = open(g);
   c.send('hello', 'k33');
-  await pause(60);
+  await until(() => c.turn('a-k33').runId === 'adm-k33');
   try {
     assert.deepEqual(g.sent.filter(f => f.method === 'prompt.submit').map(f => [f.socket, f.params.submission_id]), [[0, 'k33'], [0, 'k33']]);
     assert.deepEqual([c.turn('a-k33').status, c.turn('a-k33').runId], ['streaming', 'adm-k33']);
@@ -235,9 +273,9 @@ test('an answer whose socket drops before Hermes replies is sent again once re-a
   let dropped = false;
   const g = gateway({ answer: (method, params, s) => { if (method === 'approval.respond' && !dropped) { dropped = true; s.drop(); } } });
   const c = open(g);
-  await pause();
+  await until(live(c));
   g.foreignTurn('adm-d', 'deploy', { frames: ['start', 'approval:p-9'] });
-  await pause();
+  await until(() => c.turn('m-adm-d')?.approval);
   try {
     assert.deepEqual(await c.conn.approve('adm-d', 'p-9', 6, 'once'), { status: 'resolved' });
     assert.deepEqual(g.sent.filter(f => f.method === 'approval.respond').map(f => f.socket), [0, 1]);
@@ -253,7 +291,7 @@ test('a steer (it has no key) is sent again only after a refusal: after a droppe
     } });
     const c = open(g);
     c.send('long job', 'k34');
-    await pause(30);
+    await until(() => c.state.sync?.gens?.['adm-k34'] === 5);
     try {
       await assert.rejects(c.conn.steer('adm-k34', 'also this'));
       await pause(30);
@@ -266,16 +304,16 @@ test("a quiet chat on a retired owner's connection finds out from its liveness p
   let retired = false;
   const g = gateway({ refuse: (method, params, s) => retired && g.sockets.indexOf(s) === 0 ? 'runtime_retired' : null });
   const c = open(g, { probeMs: 10 });
-  await pause();
+  await until(live(c));
   try {
     // The owner retires in-process: the socket stays open, but its fanout is gone and every request on it is refused.
     retired = true;
     g.sockets[0].attached = false;
-    await pause(60);
+    await until(() => g.sockets.length === 2 && g.sockets[1].attached && live(c)());
     assert.equal(g.sockets.length, 2, 're-attached');
     assert.equal(g.sockets[0].readyState, 3);
     g.foreignTurn('adm-after', 'after the restart', { frames: ['start', 'delta:Hi'] });
-    await pause();
+    await until(() => c.text('adm-after') === 'Hi');
     assert.equal(c.text('adm-after'), 'Hi');
   } finally { c.conn.close(); }
 });
@@ -285,7 +323,7 @@ test("an attach's read of a running turn's progress that Hermes can't answer now
   const g = gateway({ snapshot: { running: true, execution_generation: 6, pending: [{ admission_id: 'adm-run', input_id: 'desk-r', text: 'long job', status: 'started', execution_generation: 6, client: DESKTOP }] },
     answer: (method) => method === 'session.events.since' ? { error: 'storage_unavailable' } : undefined });
   const c = open(g);
-  await pause(40);
+  await until(live(c));
   try {
     assert.deepEqual(g.sent.filter(f => f.method === 'session.events.since').map(f => f.socket), [0, 0], 'asked once more, on the same connection');
     assert.equal(c.state.sync.conn, 'live', 'attached without it');

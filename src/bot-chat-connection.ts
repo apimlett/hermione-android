@@ -246,7 +246,7 @@ export class BotChatConnection implements BotChatHandle {
    *  it settled (a receipt says so, or a frame or history ended it meanwhile) or Hermes refuses the question
    *  itself. Never resubmitted. Hermes still not answering after the retry budget gives the turn up for now, as
    *  a lost connection does (the chat is free; Retry sends the same key); it's asked again after the longest
-   *  wait while the app is in the foreground, and at every attach. */
+   *  wait while the app is in the foreground, when the app comes back to it, and at every attach. */
   private settle(adm: string) {
     if (this.asking.has(adm)) return;
     this.asking.add(adm);
@@ -383,6 +383,12 @@ export class BotChatConnection implements BotChatHandle {
   background(on: boolean) {
     this.bg = on;
     if (on && this.pauseIfIdle()) return;
+    if (!on && this.live) {
+      // Back on a connection that stayed attached (the phone's own turn kept it): the outcomes given up on
+      // while away are asked again now, not only at the next attach.
+      const chat = this.host.chat(), running = ownRunning(chat);
+      for (const adm of ownUnsettled(chat)) if (!running.includes(adm)) this.settle(adm);
+    }
     this.wake?.();
   }
 
