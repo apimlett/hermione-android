@@ -62,7 +62,9 @@ export class LiveBackend implements Backend {
     if (!bridge) return Promise.resolve(null);
     let p = this.shared.get(b.profile);
     if (!p) {
-      p = bridge.botChat(b.profile).then((r) => r.session_id, (e) => {
+      // The lineage root (`id`), not the current segment (`session_id`): the root survives compaction
+      // (Hermes resolves it to the tip on resume), a cached segment id goes stale.
+      p = bridge.botChat(b.profile).then((r) => r.id || r.session_id, (e) => {
         if (e instanceof BridgeError && e.status === 404 && (e.code === "not_found" || e.code === "shared_chat_disabled")) return null;
         throw e;
       });
@@ -71,9 +73,18 @@ export class LiveBackend implements Backend {
     }
     return p;
   }
+  /** The relay refused the cached id: forget it and look the Bot Chat up again. */
+  private async refreshSharedChat(b: Bot): Promise<string> {
+    this.shared.delete(b.profile);
+    this.sharedKnown.delete(b.profile);
+    const id = await this.sharedChat(b);
+    if (!id) throw Object.assign(new Error("The bridge no longer relays the shared Bot Chat."), { status: 404, code: "shared_chat_disabled" });
+    return id;
+  }
   private gatewayChat(b: Bot): GatewayChatClient {
     const t = bridgeTarget(this.cfg)!;
-    return new GatewayChatClient({ bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory });
+    return new GatewayChatClient({ bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory,
+      cfClientId: this.cfg.cfClientId, cfClientSecret: this.cfg.cfClientSecret, resolve: () => this.refreshSharedChat(b) });
   }
   async watchBotChat(b: Bot, onEvent: (e: MirrorEvent) => void): Promise<MirrorHandle | null> {
     const sid = await this.sharedChat(b).catch(() => null);
@@ -375,6 +386,9 @@ export class LiveBackend implements Backend {
     const run = async (sid: string) => {
       try { return await bridge.runCommand(b.profile, sid, command); } catch (e) { throw commandError(e); }
     };
+    // The shared chat's id is its lineage root; Hermes runs commands in its current segment.
+    if (sessionId && (await this.sharedChat(b).catch(() => null)) === sessionId)
+      sessionId = (await bridge.botChat(b.profile).catch(() => null))?.session_id || sessionId;
     try { return await run(sessionId); }
     catch (e) {
       if (!(e instanceof CommandError) || e.failure.kind !== "not_owned" || !profileWide) throw e;

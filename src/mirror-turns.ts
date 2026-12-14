@@ -24,7 +24,7 @@ function waitingPrompts(turns: Turn[]): string[] {
 }
 
 export function applyMirror(turns: Turn[], ev: MirrorEvent, freshId: () => string, at = Date.now()): Turn[] {
-  if (ev.type === "resync") return turns;
+  if (ev.type === "resync" || ev.type === "refused") return turns; // app-state handles both itself
   if (ev.type === "actions") return applyStream(turns, replyId(ev.admissionId), ev.actions, freshId, at);
   // A turn already on screen (a replay or a re-attach shows it again) is the same turn.
   if (turns.some((t) => (t.role === "assistant" && t.runId === ev.admissionId) || t.id === replyId(ev.admissionId))) return turns;

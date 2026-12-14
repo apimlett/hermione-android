@@ -46,13 +46,38 @@ export const defaultSocketFactory: SocketFactory = (url, protocols, headers) =>
 
 export type SharedChatOptions = {
   bridgeUrl: string; bridgeKey: string; profile: string;
+  /** Cloudflare Access service token, sent the way bridge.ts sends it when both are set. */
+  cfClientId?: string; cfClientSecret?: string;
   socketFactory?: SocketFactory;
   fetchImpl?: (url: string, init: any) => Promise<Response>;
+  /** Looks the Bot Chat up again, dropping any cached id (LiveBackend's cache); default: GET /bot-chat. */
+  resolve?: () => Promise<string>;
   /** Waits between reconnect attempts; their count is the retry budget. */
   backoff?: number[];
   /** Per-request deadline on the socket. */
   requestMs?: number;
 };
+
+/** The Origin the app's sockets send. React Native on Android adds a default https Origin unless one is
+ *  given (WebSocketModule), and the bridge refuses web origins, so the app names itself with a non-web one. */
+export const APP_ORIGIN = "android-app://hermione";
+
+/** The bridge key, plus the Cloudflare Access service token when one is configured (as bridge.ts). */
+export function bridgeHeaders(o: Pick<SharedChatOptions, "bridgeKey" | "cfClientId" | "cfClientSecret">): Record<string, string> {
+  const h: Record<string, string> = { Authorization: `Bearer ${o.bridgeKey}` };
+  if (o.cfClientId && o.cfClientSecret) { h["CF-Access-Client-Id"] = o.cfClientId; h["CF-Access-Client-Secret"] = o.cfClientSecret; }
+  return h;
+}
+
+async function bridgeGet<T>(o: SharedChatOptions, path: string): Promise<T> {
+  const f = o.fetchImpl ?? ((u: string, i: any) => expoFetch(u, i) as unknown as Promise<Response>);
+  const res = await f(`${o.bridgeUrl.replace(/\/+$/, "")}/v1/profiles/${encodeURIComponent(o.profile)}${path}`,
+    { headers: { ...bridgeHeaders(o), Accept: "application/json" } });
+  const text = await res.text();
+  let body: any = null; try { body = text ? JSON.parse(text) : null; } catch {}
+  if (!res.ok) { const e: any = new Error(body?.error?.message ?? `HTTP ${res.status}`); e.status = res.status; e.code = body?.error?.code; throw e; }
+  return body as T;
+}
 
 export function botChatSocketUrl(bridgeUrl: string, profile: string): string {
   return `${bridgeUrl.replace(/\/+$/, "").replace(/^http/, "ws")}/v1/profiles/${encodeURIComponent(profile)}/bot-chat/socket`;
@@ -62,7 +87,65 @@ export function botChatSocketUrl(bridgeUrl: string, profile: string): string {
 export class GatewayRpcError extends Error {
   constructor(public reason: string, public detail?: string) { super(detail || reason); this.name = "GatewayRpcError"; }
 }
+/** The Bot Chat can't be reached any more, even after looking it up again: retrying won't help. */
+export class BotChatRefused extends GatewayRpcError {
+  constructor(reason: string, detail: string) { super(reason, detail); this.name = "BotChatRefused"; }
+}
 class SocketClosed extends Error {}
+const notBotChat = (e: unknown) => e instanceof GatewayRpcError && e.reason === "not_bot_chat";
+
+/** Looks the Bot Chat up again (its stable root id). A 4xx answer (no Bot Chat any more, relay off, key
+ *  or profile refused) is final; anything else is a transient failure for the caller's backoff. */
+export async function resolveBotChat(o: SharedChatOptions): Promise<string> {
+  try {
+    if (o.resolve) return await o.resolve();
+    const r = await bridgeGet<{ session_id?: string; id?: string }>(o, "/bot-chat");
+    const id = r?.id || r?.session_id;
+    if (!id) throw new BotChatRefused("bot_chat_missing", "The bridge no longer finds this bot's Bot Chat.");
+    return id;
+  } catch (e: any) {
+    if (e instanceof GatewayRpcError) throw e;
+    if (typeof e?.status === "number" && e.status >= 400 && e.status < 500 && e.status !== 429)
+      throw new BotChatRefused(String(e.code ?? e.status), String(e.message ?? e));
+    throw e;
+  }
+}
+
+/** A Bot Chat's ids: `root` is stable (the lineage root the bridge's lookup returns as `id`; Hermes resolves
+ *  it to the current segment), `tip` is the segment the gateway last named (it changes on compaction). */
+export type BotChatIds = { root: string; tip: string };
+
+/** Attaches `sock` to the Bot Chat. With a replay `cursor` (a reconnect) the missed frames are asked first
+ *  and then the same id is resumed: the order Hermes's catch-up expects (gateway/session_events.py:201-213).
+ *  When the relay says an id isn't the Bot Chat any more (a compaction moved the tip, or the chat was
+ *  replaced), the root is resumed instead, then a freshly looked-up id; `moved` says the cursor no longer
+ *  applies. A refusal after the fresh lookup is final (BotChatRefused). `ids` null resumes by title. */
+export async function attachBotChat(sock: GatewaySocket, o: SharedChatOptions, ids: BotChatIds | null,
+  cursor?: { lastSeq: number; epoch?: string }) {
+  const resume = (params: Record<string, unknown>) => sock.request<any>("session.resume", { ...params, omit_messages: true });
+  let since: any = null, moved = false, snap: any;
+  if (!ids) snap = await resume({ title: "Bot Chat" });
+  else {
+    if (cursor) {
+      try { since = await sock.request<any>("session.events.since", { session_id: ids.tip, last_sequence: cursor.lastSeq, ...(cursor.epoch ? { replay_epoch: cursor.epoch } : {}) }); }
+      catch (e) { if (!notBotChat(e)) throw e; moved = true; }
+    }
+    if (cursor && !moved) snap = await resume({ session_id: ids.tip });
+    else {
+      try { snap = await resume({ session_id: ids.root }); }
+      catch (e) {
+        if (!notBotChat(e)) throw e;
+        const fresh = await resolveBotChat(o);
+        if (fresh === ids.root) throw new BotChatRefused("not_bot_chat", "The bridge won't open this bot's Bot Chat any more. Reload the chat, or check the bridge's allowed profiles.");
+        ids = { root: fresh, tip: fresh }; moved = true;
+        try { snap = await resume({ session_id: fresh }); }
+        catch (e2) { if (notBotChat(e2)) throw new BotChatRefused("not_bot_chat", "The bridge refused this bot's Bot Chat."); throw e2; }
+      }
+    }
+  }
+  const tip = typeof snap?.session_id === "string" ? snap.session_id : ids?.tip;
+  return { snap, since, moved, ids: tip ? { root: ids?.root ?? tip, tip } : null };
+}
 
 /** JSON-RPC over one WebSocket: requests matched by id, events to a listener. */
 export class GatewaySocket {
@@ -77,7 +160,7 @@ export class GatewaySocket {
     const factory = o.socketFactory ?? defaultSocketFactory;
     return new Promise((resolve, reject) => {
       let sock: SocketLike;
-      try { sock = factory(botChatSocketUrl(o.bridgeUrl, o.profile), [GATEWAY_PROTOCOL], { Authorization: `Bearer ${o.bridgeKey}` }); }
+      try { sock = factory(botChatSocketUrl(o.bridgeUrl, o.profile), [GATEWAY_PROTOCOL], { ...bridgeHeaders(o), Origin: APP_ORIGIN }); }
       catch (e) { reject(e); return; }
       const gs = new GatewaySocket(sock, o.requestMs ?? 20000);
       let opened = false;
@@ -154,7 +237,7 @@ export function gatewayActions(ev: any, admission: string | undefined): TurnActi
 const TEXT_ONLY = "Images and files can't be sent to the shared Bot Chat from the phone yet. Send the text on its own, or attach it on Hermes Desktop.";
 export const DEFAULT_BACKOFF = [1000, 2000, 4000, 8000, 15000, 15000, 15000];
 
-export type LiveTurn = { sock: GatewaySocket | null; sessionId: string; generation?: number; holdQueue: boolean };
+export type LiveTurn = { sock: GatewaySocket | null; sessionId: string; rootId?: string; generation?: number; holdQueue: boolean };
 
 /** ChatClient for the shared Bot Chat. `runId` is the Hermes admission id of the turn. */
 export class GatewayChatClient implements ChatClient {
@@ -183,15 +266,7 @@ export class GatewayChatClient implements ChatClient {
   }
   constructor(private o: SharedChatOptions) {}
 
-  private async bridge<T>(path: string): Promise<T> {
-    const f = this.o.fetchImpl ?? ((u: string, i: any) => expoFetch(u, i) as unknown as Promise<Response>);
-    const res = await f(`${this.o.bridgeUrl.replace(/\/+$/, "")}/v1/profiles/${encodeURIComponent(this.o.profile)}${path}`,
-      { headers: { Authorization: `Bearer ${this.o.bridgeKey}`, Accept: "application/json" } });
-    const text = await res.text();
-    let body: any = null; try { body = text ? JSON.parse(text) : null; } catch {}
-    if (!res.ok) { const e: any = new Error(body?.error?.message ?? `HTTP ${res.status}`); e.status = res.status; e.code = body?.error?.code; throw e; }
-    return body as T;
-  }
+  private bridge<T>(path: string): Promise<T> { return bridgeGet<T>(this.o, path); }
 
   capabilities() { return Promise.resolve({ transport: GATEWAY_PROTOCOL, shared_chat: true }); }
   listSessions(): Promise<unknown> { return Promise.reject(new Error("The shared Bot Chat lists no other sessions.")); }
@@ -199,20 +274,21 @@ export class GatewayChatClient implements ChatClient {
   /** The Bot Chat's newest transcript rows, oldest first ({messages:[{role, content, timestamp}]}). */
   messages(_sessionId: string) { return this.bridge<unknown>("/bot-chat/messages?limit=200"); }
 
-  private async attach(sessionId: string | undefined) {
+  private async attach(ids: BotChatIds | null) {
     const sock = await GatewaySocket.open(this.o);
     // A label for "continued on ..." lines in other surfaces; attribution only, never a grant.
     void sock.request("client.capabilities", { client: SHARED_CHAT_CLIENT }).catch(() => {});
-    const snap = await sock.request<any>("session.resume", sessionId ? { session_id: sessionId } : { title: "Bot Chat" });
-    return { sock, snap };
+    try { return { sock, ...(await attachBotChat(sock, this.o, ids)) }; }
+    catch (e) { sock.close(); throw e; }
   }
 
   /** The socket of a live turn, or a short-lived attach for an answer that outlived it. */
   private async withTurn<T>(runId: string, fn: (sock: GatewaySocket, t: LiveTurn) => Promise<T>): Promise<T> {
     const t = GatewayChatClient.live.get(runId);
     if (t?.sock && !t.sock.closed) return fn(t.sock, t);
-    const { sock, snap } = await this.attach(t?.sessionId);
-    try { return await fn(sock, { sock, sessionId: snap.session_id, generation: t?.generation ?? snap.execution_generation, holdQueue: "queue_held" in (snap ?? {}) }); }
+    const root = t?.rootId ?? t?.sessionId;
+    const { sock, snap, ids } = await this.attach(root ? { root, tip: root } : null);
+    try { return await fn(sock, { sock, sessionId: ids?.tip ?? snap.session_id, rootId: ids?.root, generation: t?.generation ?? snap.execution_generation, holdQueue: "queue_held" in (snap ?? {}) }); }
     finally { sock.close(); }
   }
 
@@ -246,7 +322,7 @@ export class GatewayChatClient implements ChatClient {
     let wake: (() => void) | null = null;
     let admission: string | undefined;
     let lastSeq = 0, epoch: string | undefined;
-    const turn: LiveTurn = { sock: null, sessionId, holdQueue: false };
+    const turn: LiveTurn = { sock: null, sessionId, rootId: sessionId, holdQueue: false };
     const promptsShown = new Map<string, number>();
     const emit = (a: TurnAction) => {
       if (ended || aborted) return;
@@ -295,13 +371,22 @@ export class GatewayChatClient implements ChatClient {
     };
 
     const connect = async (first: boolean) => {
-      const { sock, snap } = await this.attach(turn.sessionId || undefined);
+      const sock = await GatewaySocket.open(this.o);
       turn.sock = sock;
-      turn.sessionId = snap.session_id ?? turn.sessionId;
+      if (aborted) { sock.close(); return sock; }
+      // Live frames wait until the replay is applied: one handled first would raise lastSeq past the
+      // replayed frames, and they'd be dropped as already seen.
+      let held: any[] | null = [];
+      sock.onEvent = (ev) => { if (held) held.push(ev); else handle(ev); };
+      const release = () => { const h = held ?? []; held = null; for (const ev of h) handle(ev); };
+      void sock.request("client.capabilities", { client: SHARED_CHAT_CLIENT }).catch(() => {});
+      const ids = turn.sessionId ? { root: turn.rootId ?? turn.sessionId, tip: turn.sessionId } : null;
+      const { snap, since, moved, ids: now } = await attachBotChat(sock, o, ids, first ? undefined : { lastSeq, epoch });
+      if (now) { turn.sessionId = now.tip; turn.rootId = now.root; }
       turn.holdQueue = "queue_held" in (snap ?? {});
-      sock.onEvent = handle;
       if (first) {
         epoch = snap.replay_epoch; lastSeq = Number(snap.last_sequence ?? 0);
+        release();
         const submissionId = opts.key ?? `hm-${Date.now().toString(36)}`;
         GatewayChatClient.markOwnInput(submissionId); // before sending: its pending row may arrive first
         const r = await sock.request<any>("prompt.submit", { session_id: turn.sessionId, text: input as string, submission_id: submissionId });
@@ -310,16 +395,18 @@ export class GatewayChatClient implements ChatClient {
         if (typeof r.execution_generation === "number") turn.generation = r.execution_generation;
         emit({ type: "run", runId: admission! });
         GatewayChatClient.live.set(admission!, turn);
-        const held = early ?? []; early = null;
-        for (const ev of held) handle(ev);
+        const early_ = early ?? []; early = null;
+        for (const ev of early_) handle(ev);
         for (const a of outcomeAction(r)) emit(a);
         if (ended) finish();
         return sock;
       }
-      // Reconnect: replay what was missed, then the snapshot's open prompts, then the receipt.
-      const since = await sock.request<any>("session.events.since", { session_id: turn.sessionId, last_sequence: lastSeq, ...(epoch ? { replay_epoch: epoch } : {}) });
-      if (!since?.snapshot_required) for (const ev of Array.isArray(since?.events) ? since.events : []) handle(ev);
-      else if (typeof since?.replay_epoch === "string") { epoch = since.replay_epoch; lastSeq = Number(since.latest_seq ?? 0); }
+      // Reconnect: replay what was missed (asked before the resume), then live frames, then the
+      // snapshot's open prompts, then the receipt.
+      if (since && !since.snapshot_required) for (const ev of Array.isArray(since.events) ? since.events : []) handle(ev);
+      else if (since && typeof since.replay_epoch === "string") { epoch = since.replay_epoch; lastSeq = Number(since.latest_seq ?? 0); }
+      else if (moved) { epoch = snap?.replay_epoch; lastSeq = Number(snap?.last_sequence ?? 0); } // a new segment: the old cursor is void
+      release();
       if (ended) return sock;
       restorePrompts(snap);
       const rc = await sock.request<any>("prompt.receipt", { session_id: turn.sessionId, admission_id: admission!, include_result: true });
@@ -339,6 +426,7 @@ export class GatewayChatClient implements ChatClient {
         let sock: GatewaySocket;
         try { sock = await connect(first); }
         catch (e) {
+          turn.sock?.close(); // a half-attached socket is never reused
           if (aborted || ended) return;
           if (e instanceof GatewayRpcError) {
             finish();

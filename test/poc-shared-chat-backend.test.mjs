@@ -10,10 +10,10 @@ const { LiveBackend } = await import('../node_modules/.cache/poc-shared-chat/liv
 
 const BASE = 'https://host.example.ts.net';
 const BOT_ID = 'local-botchat-demo';
-let mode, calls;
+let mode, calls, root;
 const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 beforeEach(() => {
-  mem.clear(); calls = []; mode = 'shared';
+  mem.clear(); calls = []; mode = 'shared'; root = BOT_ID;
   globalThis.fetch = async (url, init = {}) => {
     const u = new URL(url); const method = init.method ?? 'GET';
     calls.push(`${method} ${u.pathname}${u.search}`);
@@ -23,7 +23,8 @@ beforeEach(() => {
       if (mode === 'missing') return json(404, { error: { code: 'bot_chat_missing', message: 'This profile has no Bot Chat yet.' } });
       if (mode === 'down') return json(503, { error: { code: 'chat_unavailable', message: "Hermes's gateway isn't running." } });
       if (u.pathname.endsWith('/messages')) return json(200, { session_id: BOT_ID, messages: [{ role: 'user', content: 'from desktop', timestamp: 1 }] });
-      return json(200, { session_id: BOT_ID, id: BOT_ID, title: 'Bot Chat', transport: 'hermes-gateway-v1', socket: '/v1/profiles/mobile-demo/bot-chat/socket' });
+      // `id` is the lineage root (stable), `session_id` the current segment (it moves on compaction).
+      return json(200, { session_id: `${root}-segment-3`, id: root, title: 'Bot Chat', transport: 'hermes-gateway-v1', socket: '/v1/profiles/mobile-demo/bot-chat/socket' });
     }
     if (u.pathname === '/p/mobile-demo/api/sessions' && method === 'GET') return json(200, { object: 'list', data: [] });
     if (u.pathname === '/p/mobile-demo/api/sessions' && method === 'POST') {
@@ -88,6 +89,35 @@ test('the shared chat is never forked or renamed from the phone', async () => {
   await be.abandonBotChat(bot); // a refusal must not move the bot to a phone session
   assert.equal(await be.botChatSession(bot), BOT_ID);
   await assert.rejects(be.updateSession(bot, BOT_ID, { title: 'Renamed' }), /canonical Bot Chat/);
+});
+
+test('the cached Bot Chat id is its stable root; one the relay refuses is dropped and looked up again', async () => {
+  const REPLACED = 'local-botchat-replaced';
+  const resumes = [];
+  const socketFactory = () => {
+    const s = { readyState: 0 };
+    s.send = (data) => {
+      const f = JSON.parse(data);
+      if (f.method === 'session.resume') resumes.push(f.params.session_id);
+      const refused = f.method === 'session.resume' && f.params.session_id !== REPLACED;
+      queueMicrotask(() => s.onmessage?.({ data: JSON.stringify(refused
+        ? { jsonrpc: '2.0', id: f.id, error: { code: 4003, message: 'not_bot_chat', data: { reason: 'not_bot_chat' } } }
+        : { jsonrpc: '2.0', id: f.id, result: f.method === 'session.resume' ? { session_id: f.params.session_id, replay_epoch: 'e1', last_sequence: 0, pending: [], prompts: [] } : {} }) }));
+    };
+    s.close = () => { s.readyState = 3; queueMicrotask(() => s.onclose?.({ code: 1000 })); };
+    queueMicrotask(() => { s.readyState = 1; s.onopen?.(); });
+    return s;
+  };
+  const be = backend({ socketFactory });
+  assert.equal(await be.botChatSession(bot), BOT_ID, 'the root, not the current segment');
+  root = REPLACED; // the Bot Chat was replaced on the server: the cached id is stale
+  const events = [];
+  const h = await be.watchBotChat(bot, (e) => events.push(e));
+  await new Promise(r => setTimeout(r, 40));
+  assert.deepEqual(resumes, [BOT_ID, REPLACED]);
+  assert.equal(await be.botChatSession(bot), REPLACED, 'the cache holds the fresh id');
+  assert.ok(!events.some(e => e.type === 'refused'));
+  h.close();
 });
 
 test('the live mirror is offered only for the shared chat', async () => {

@@ -19,7 +19,7 @@
 // replay ring (session.events.since) and the snapshot's open prompts instead of being skipped, and an
 // automation turn shows its reply (without a user bubble).
 import type { TurnAction } from "./chat-model";
-import { DEFAULT_BACKOFF, GatewayChatClient, gatewayActions, GatewaySocket, SHARED_CHAT_CLIENT, type LiveTurn, type SharedChatOptions } from "./gateway-chat";
+import { attachBotChat, type BotChatIds, DEFAULT_BACKOFF, GatewayChatClient, gatewayActions, GatewayRpcError, GatewaySocket, SHARED_CHAT_CLIENT, type LiveTurn, type SharedChatOptions } from "./gateway-chat";
 
 export type MirrorEvent =
   /** Another surface's turn started (or was already running when the phone attached: inFlight). ``text``
@@ -27,7 +27,10 @@ export type MirrorEvent =
   | { type: "turn"; admissionId: string; text: string; client: { name?: string; kind?: string } | null; inFlight: boolean }
   | { type: "actions"; admissionId: string; actions: TurnAction[] }
   /** The gateway can't replay what the phone missed: reload history (running turns continue). */
-  | { type: "resync" };
+  | { type: "resync" }
+  /** The bridge or Hermes refuses this Bot Chat for good (even after looking it up again): the mirror has
+   *  stopped and won't retry; show `message`. */
+  | { type: "refused"; reason: string; message: string };
 export type MirrorHandle = { close(): void; pause(): void; resume(): void };
 
 const BACKFILL = 400; // frames of the replay ring read for a turn already running at attach
@@ -48,18 +51,25 @@ export class BotChatMirror {
   private ended = new Set<string>();
   private held = new Map<string, any[]>();
   private wake: (() => void) | null = null;
-  constructor(private o: SharedChatOptions, private sessionId: string, private emit: (e: MirrorEvent) => void) {}
+  /** `root` is what the mirror resumes by (stable across compaction); `tip` is the segment events name. */
+  private ids: BotChatIds;
+  private get sessionId() { return this.ids.tip; }
+  constructor(private o: SharedChatOptions, sessionId: string, private emit: (e: MirrorEvent) => void) {
+    this.ids = { root: sessionId, tip: sessionId };
+  }
 
   start(): MirrorHandle {
     void this.loop();
     return {
-      close: () => {
-        this.closed = true; this.wake?.(); this.sock?.close();
-        for (const adm of this.shown.keys()) GatewayChatClient.forgetLive(adm);
-      },
+      close: () => this.stop(),
       pause: () => { this.paused = true; this.sock?.close(); },
       resume: () => { if (!this.paused) return; this.paused = false; this.wake?.(); },
     };
+  }
+
+  private stop() {
+    this.closed = true; this.wake?.(); this.sock?.close();
+    for (const adm of this.shown.keys()) GatewayChatClient.forgetLive(adm);
   }
 
   private sleep(ms: number) {
@@ -78,9 +88,16 @@ export class BotChatMirror {
         const sock = await this.connect();
         failures = 0;
         await new Promise<void>((r) => { sock.onClose = () => r(); if (sock.closed) r(); });
-      } catch {
+      } catch (e) {
         failures++;
         this.sock?.close();
+        if (e instanceof GatewayRpcError && !this.closed) {
+          // A refusal, not a dropped connection (a stale id was already looked up again in
+          // attachBotChat): retrying would repeat it forever, so stop and say why.
+          this.stop();
+          this.emit({ type: "refused", reason: e.reason, message: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the Bot Chat (${e.reason}).` });
+          return;
+        }
       }
       if (this.closed || this.paused) continue;
       await this.sleep(backoff[Math.min(Math.max(failures - 1, 0), backoff.length - 1)]);
@@ -91,22 +108,24 @@ export class BotChatMirror {
     const sock = await GatewaySocket.open(this.o);
     this.sock = sock;
     if (this.closed || this.paused) { sock.close(); return sock; }
-    sock.onEvent = (ev) => this.handle(ev);
+    // Live frames wait until the replay is applied: one handled first would raise lastSeq past the
+    // replayed frames, and they'd be dropped as already seen.
+    let held: any[] | null = [];
+    sock.onEvent = (ev) => { if (held) held.push(ev); else this.handle(ev); };
     void sock.request("client.capabilities", { client: SHARED_CHAT_CLIENT }).catch(() => {});
+    // Reconnect: the frames missed since the last one seen, then re-attach to the same id (the order
+    // the gateway's catch-up expects, gateway/session_events.py:201-213). omit_messages: history comes
+    // from the bridge's transcript read; the attach reads no rows (gateway/session_controls.py:816-818).
+    const { snap, since, moved, ids } = await attachBotChat(sock, this.o, this.ids,
+      this.attached ? { lastSeq: this.lastSeq, ...(this.epoch ? { epoch: this.epoch } : {}) } : undefined);
+    if (ids) this.ids = ids;
     let fresh = !this.attached;
     if (this.attached) {
-      // Reconnect: the frames missed since the last one seen, then re-attach. That's the order the
-      // gateway's catch-up expects (gateway/session_events.py:202-213 catch_up).
-      const since = await sock.request<any>("session.events.since", { session_id: this.sessionId, last_sequence: this.lastSeq, ...(this.epoch ? { replay_epoch: this.epoch } : {}) });
-      if (since?.snapshot_required) { fresh = true; this.emit({ type: "resync" }); }
-      else for (const ev of Array.isArray(since?.events) ? since.events : []) this.handle(ev);
+      if (moved || !since || since.snapshot_required) { fresh = true; this.emit({ type: "resync" }); }
+      else for (const ev of Array.isArray(since.events) ? since.events : []) this.handle(ev);
     }
-    // omit_messages: history comes from the bridge's transcript read; the attach reads no rows
-    // (gateway/session_controls.py:816-818).
-    const snap = await sock.request<any>("session.resume", { session_id: this.sessionId, omit_messages: true });
-    if (typeof snap?.session_id === "string") this.sessionId = snap.session_id;
     this.attached = true;
-    for (const t of this.shown.values()) t.sock = sock;
+    for (const t of this.shown.values()) { t.sock = sock; t.sessionId = this.ids.tip; t.rootId = this.ids.root; }
     this.remember(snap?.pending);
     if (fresh) {
       this.epoch = snap?.replay_epoch; this.lastSeq = Number(snap?.last_sequence ?? 0);
@@ -117,6 +136,8 @@ export class BotChatMirror {
       for (const adm of [...this.shown.keys()]) if (!running.includes(adm)) this.finish(adm, [{ type: "done", status: "completed" }]);
       for (const adm of running) await this.inFlight(sock, adm, snap);
     }
+    const live = held ?? []; held = null;
+    for (const ev of live) this.handle(ev);
     return sock;
   }
 
@@ -178,7 +199,7 @@ export class BotChatMirror {
   private begin(adm: string, row: any, inFlight: boolean, generation: unknown) {
     const text = row.automation || row.display_kind === "hidden" ? "" : String(row.text ?? "");
     const client = row.client && typeof row.client === "object" ? row.client : null;
-    const live: Shown = { sock: this.sock, sessionId: this.sessionId, generation: typeof generation === "number" ? generation : undefined, holdQueue: false, prompts: new Set() };
+    const live: Shown = { sock: this.sock, sessionId: this.sessionId, rootId: this.ids.root, generation: typeof generation === "number" ? generation : undefined, holdQueue: false, prompts: new Set() };
     this.shown.set(adm, live);
     GatewayChatClient.registerLive(adm, live);
     this.emit({ type: "turn", admissionId: adm, text, client, inFlight });

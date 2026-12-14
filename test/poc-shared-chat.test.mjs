@@ -75,10 +75,11 @@ test('a turn is a prompt.submit on the shared Bot Chat and streams back as the u
   const s0 = gw.sockets[0];
   assert.equal(s0.url, 'wss://host.example.ts.net/bridge/v1/profiles/mobile-demo/bot-chat/socket');
   assert.deepEqual(s0.protocols, ['hermes-gateway-v1']);
-  assert.deepEqual(s0.headers, { Authorization: `Bearer ${KEY}` });
+  assert.deepEqual(s0.headers, { Authorization: `Bearer ${KEY}`, Origin: 'android-app://hermione' });
   const submit = gw.sent.find(f => f.method === 'prompt.submit');
   assert.deepEqual(submit.params, { session_id: BOT, text: 'hi there', submission_id: 'k1' });
-  assert.deepEqual(gw.sent.find(f => f.method === 'session.resume').params, { session_id: BOT });
+  // omit_messages: the turn needs no transcript rows (history comes from the bridge), as the mirror does.
+  assert.deepEqual(gw.sent.find(f => f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
   assert.deepEqual(actions.map(a => a.type), ['run', 'delta', 'tool', 'tool', 'delta', 'final', 'done']);
   assert.equal(actions[0].runId, 'adm-k1');
   assert.equal(actions.filter(a => a.type === 'delta').map(a => a.text).join(''), 'Hello');
@@ -174,6 +175,82 @@ test('a dropped socket reconnects, replays missed events once, and restores open
   assert.equal(gw.sent.filter(f => f.method === 'prompt.submit').length, 1, 'never resubmitted');
   const restored = actions.find(a => a.type === 'approval');
   assert.equal(restored.approval.requestId, 'p-9');
+});
+
+test('a reconnect asks for the missed frames before re-attaching, and a live frame that beats the replay is not lost', async () => {
+  const gw = fakeGateway((method, params, conn) => {
+    const second = gw.sockets.indexOf(conn.socket) === 1;
+    if (method === 'session.resume') return snapshot(second ? { running: true, last_sequence: 4 } : {});
+    if (method === 'prompt.submit') { conn.after = () => { conn.emit('message.delta', { text: 'A' }, stamp('k9')); conn.socket.drop(); }; return receipt('k9'); }
+    if (method === 'session.events.since') {
+      gw.setSeq(3);
+      conn.emit('message.delta', { text: 'D' }, stamp('k9')); // live (seq 4), delivered before the replay's answer
+      return { events: [
+        { type: 'message.delta', session_id: BOT, payload: { text: 'B' }, seq: 2, replay_epoch: 'e1', ...stamp('k9') },
+        { type: 'message.delta', session_id: BOT, payload: { text: 'C' }, seq: 3, replay_epoch: 'e1', ...stamp('k9') }],
+        snapshot_required: false, truncated: false, replay_epoch: 'e1', latest_seq: 3 };
+    }
+    if (method === 'prompt.receipt') return receipt('k9', { status: 'started' });
+    return {};
+  });
+  const actions = [];
+  client(gw).streamTurn(BOT, 'go', a => actions.push(a), { key: 'k9' });
+  await pause(60);
+  const second = gw.sent.filter(f => f.socket === 1).map(f => f.method);
+  assert.ok(second.indexOf('session.events.since') < second.indexOf('session.resume'), `Hermes's catch-up order: ${second}`);
+  assert.deepEqual(gw.sent.find(f => f.socket === 1 && f.method === 'session.resume').params, { session_id: BOT, omit_messages: true });
+  assert.equal(actions.filter(a => a.type === 'delta').map(a => a.text).join(''), 'ABCD');
+});
+
+test('a turn on a stale Bot Chat id looks the chat up again (Desktop replaced it), instead of failing', async () => {
+  const NEW = 'local-botchat-2';
+  const gw = fakeGateway((method, params, conn) => {
+    if (method === 'session.resume') return params.session_id === NEW ? snapshot({ session_id: NEW }) : { error: 'not_bot_chat' };
+    if (method === 'prompt.submit') { conn.after = () => conn.emit('message.complete', { text: 'ok', status: 'complete' }, { ...stamp('k10'), session_id: NEW }); return receipt('k10'); }
+    return {};
+  });
+  let resolved = 0;
+  const actions = [];
+  client(gw, { resolve: async () => { resolved++; return NEW; } }).streamTurn(BOT, 'hi', a => actions.push(a), { key: 'k10' });
+  await pause(40);
+  assert.equal(resolved, 1);
+  assert.equal(gw.sent.find(f => f.method === 'prompt.submit').params.session_id, NEW);
+  assert.deepEqual(actions.at(-1), { type: 'done', status: 'completed' });
+});
+
+test('a Bot Chat the relay still refuses after a fresh lookup fails the turn once, with no retries', async () => {
+  const gw = fakeGateway((method) => method === 'session.resume' ? { error: 'not_bot_chat' } : {});
+  let resolved = 0;
+  const actions = [];
+  client(gw, { resolve: async () => { resolved++; return BOT; } }).streamTurn(BOT, 'hi', a => actions.push(a), { key: 'k12' });
+  await pause(60);
+  assert.equal(resolved, 1);
+  assert.equal(gw.sockets.length, 1);
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].status, 'failed');
+  assert.equal(actions[0].code, 'not_bot_chat');
+  assert.equal(gw.sent.filter(f => f.method === 'prompt.submit').length, 0);
+});
+
+test('with a Cloudflare Access token configured, the socket and the bridge reads carry it (as bridge.ts does)', async () => {
+  const gw = fakeGateway((method) => method === 'session.resume' ? snapshot() : {});
+  const fetched = [];
+  const fetchImpl = async (url, init) => { fetched.push(init.headers); return new Response(JSON.stringify({ messages: [] })); };
+  const c = client(gw, { fetchImpl, cfClientId: 'cf-id.access', cfClientSecret: 'cf-secret-value' });
+  const stop = c.streamTurn(BOT, 'x', () => {}, { key: 'k11' });
+  await pause(20);
+  stop();
+  assert.equal(gw.sockets[0].headers['CF-Access-Client-Id'], 'cf-id.access');
+  assert.equal(gw.sockets[0].headers['CF-Access-Client-Secret'], 'cf-secret-value');
+  await c.messages(BOT);
+  assert.equal(fetched[0]['CF-Access-Client-Id'], 'cf-id.access');
+  assert.equal(fetched[0]['CF-Access-Client-Secret'], 'cf-secret-value');
+  // Without one, nothing extra is sent.
+  const plain = fakeGateway((method) => method === 'session.resume' ? snapshot() : {});
+  const stop2 = client(plain).streamTurn(BOT, 'x', () => {}, { key: 'k13' });
+  await pause(20);
+  stop2();
+  assert.ok(!('CF-Access-Client-Id' in plain.sockets[0].headers));
 });
 
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {

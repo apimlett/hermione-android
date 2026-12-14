@@ -15,7 +15,7 @@ const KEY = 'bridge-key-' + 'z'.repeat(32);
 const DESKTOP = { name: 'hermes-desktop', kind: 'desktop' };
 
 /** A scripted gateway: one session, a replay ring, and a fanout to every attached socket. */
-function gateway({ snapshot = {}, ring = [], since } = {}) {
+function gateway({ snapshot = {}, ring = [], since, refuse } = {}) {
   const sockets = [], sent = [];
   let seq = ring.length ? ring[ring.length - 1].seq : 0;
   const state = { snapshot: { session_id: BOT, stored_session_id: BOT, messages: [], running: false, replay_epoch: 'e1', subscription_id: 's', execution_generation: 4, pending: [], prompts: [], ...snapshot }, ring };
@@ -52,8 +52,10 @@ function gateway({ snapshot = {}, ring = [], since } = {}) {
         sent.push({ socket: sockets.indexOf(s), ...frame });
         queueMicrotask(() => {
           let result = {};
+          const reason = refuse?.(frame.method, frame.params, s);
+          if (reason) { s.deliver({ jsonrpc: '2.0', id: frame.id, error: { code: 4003, message: reason, data: { reason } } }); return; }
           if (frame.method === 'session.resume') { s.attached = true; result = { ...state.snapshot, last_sequence: seq }; }
-          else if (frame.method === 'session.events.since') result = since ? since(frame.params, ring) : { events: ring.filter(e => e.seq > frame.params.last_sequence), snapshot_required: false, replay_epoch: 'e1', latest_seq: seq };
+          else if (frame.method === 'session.events.since') result = since ? since(frame.params, ring, s) : { events: ring.filter(e => e.seq > frame.params.last_sequence), snapshot_required: false, replay_epoch: 'e1', latest_seq: seq };
           else if (frame.method === 'approval.respond') result = { status: 'resolved' };
           s.deliver({ jsonrpc: '2.0', id: frame.id, result });
         });
@@ -67,7 +69,7 @@ function gateway({ snapshot = {}, ring = [], since } = {}) {
   };
   return g;
 }
-const client = (g) => new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: g.factory, backoff: [1, 1, 1] });
+const client = (g, extra = {}) => new GatewayChatClient({ bridgeUrl: 'https://host.example.ts.net/bridge', bridgeKey: KEY, profile: 'mobile-demo', socketFactory: g.factory, backoff: [1, 1, 1], ...extra });
 const watch = (g) => { const events = []; const h = client(g).watch(BOT, (e) => events.push(e)); return { h, events }; };
 const kinds = (events) => events.map(e => e.type === 'actions' ? e.actions.map(a => a.type).join('+') : e.type);
 const text = (events, adm) => events.filter(e => e.type === 'actions' && e.admissionId === adm).flatMap(e => e.actions).filter(a => a.type === 'delta').map(a => a.text).join('');
@@ -195,6 +197,73 @@ test('a dropped connection reconnects and replays what was missed exactly once',
   assert.equal(text(events, 'adm-net'), 'ABC');
   assert.equal(events.filter(e => e.type === 'turn').length, 1);
   h.close();
+});
+
+test('a live frame that beats the replay on reconnect does not hide the replayed frames', async () => {
+  let g;
+  g = gateway({ since: (params, ring, s) => {
+    // The gateway sends a live frame before it answers the replay (seq above the missed ones).
+    const d = g.publish('message.delta', { text: 'D' }, { admission_id: 'adm-race', execution_generation: 6 });
+    s.deliver({ jsonrpc: '2.0', method: 'event', params: d });
+    return { events: ring.filter(e => e.seq > params.last_sequence && e !== d), snapshot_required: false, replay_epoch: 'e1', latest_seq: d.seq };
+  } });
+  const { h, events } = watch(g);
+  await pause();
+  const st = { admission_id: 'adm-race', execution_generation: 6 };
+  g.foreignTurn('adm-race', 'q', { frames: ['start', 'delta:A'] });
+  await pause();
+  g.sockets[0].drop();
+  g.frame('delta:B', st); g.frame('delta:C', st); // published while the phone was away
+  await pause(40);
+  assert.equal(text(events, 'adm-race'), 'ABCD');
+  h.close();
+});
+
+test('after a compaction the mirror re-attaches by the root id, not the stale segment, and reloads history', async () => {
+  const ROOT = 'local-root';
+  let g;
+  g = gateway({ refuse: (method, params, s) => g.sockets.indexOf(s) >= 1 && params.session_id === BOT ? 'not_bot_chat' : null });
+  const events = [];
+  let resolved = 0;
+  const h = client(g, { resolve: async () => { resolved++; return ROOT; } }).watch(ROOT, (e) => events.push(e));
+  await pause();
+  assert.deepEqual(g.sent.find(f => f.method === 'session.resume').params, { session_id: ROOT, omit_messages: true });
+  g.state.snapshot = { ...g.state.snapshot, session_id: 'local-tip-2', stored_session_id: 'local-tip-2' }; // compaction
+  g.sockets[0].drop();
+  await pause(40);
+  assert.equal(g.sockets.length, 2, 'one reconnect, no retry loop');
+  assert.deepEqual(g.sent.filter(f => f.socket === 1 && f.method === 'session.resume').map(f => f.params.session_id), [ROOT]);
+  assert.ok(events.some(e => e.type === 'resync'));
+  assert.equal(resolved, 0, 'the root still resolves: no lookup needed');
+  h.close();
+});
+
+test('a Bot Chat replaced on the server is looked up again; one still refused stops the mirror with a reason', async () => {
+  const NEW = 'local-botchat-new';
+  let g;
+  g = gateway({ refuse: (method, params, s) => g.sockets.indexOf(s) >= 1 && params.session_id === BOT ? 'not_bot_chat' : null });
+  const events = [];
+  let resolved = 0;
+  const h = client(g, { resolve: async () => { resolved++; return NEW; } }).watch(BOT, (e) => events.push(e));
+  await pause();
+  g.sockets[0].drop();
+  await pause(40);
+  assert.equal(resolved, 1);
+  assert.equal(g.sockets.length, 2);
+  assert.deepEqual(g.sent.filter(f => f.socket === 1 && f.method === 'session.resume').map(f => f.params.session_id), [BOT, NEW]);
+  assert.ok(events.some(e => e.type === 'resync'));
+  h.close();
+
+  // The lookup names the same chat the relay refuses: permanent. Say so once, never retry.
+  const g2 = gateway({ refuse: (method) => method === 'session.resume' ? 'not_bot_chat' : null });
+  const events2 = [];
+  let resolved2 = 0;
+  client(g2, { resolve: async () => { resolved2++; return BOT; } }).watch(BOT, (e) => events2.push(e));
+  await pause(60);
+  assert.equal(resolved2, 1);
+  assert.equal(g2.sockets.length, 1, 'no retry loop');
+  assert.deepEqual(events2.map(e => [e.type, e.reason]), [['refused', 'not_bot_chat']]);
+  assert.equal(g2.sockets[0].readyState, 3);
 });
 
 test('when the gateway can no longer replay the gap, the app is told to reload history', async () => {

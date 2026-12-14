@@ -206,6 +206,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       patchChat(bot.id, (c) => ({ ...c, turns: q.reduce((turns, e) => applyMirror(turns, e, () => nextId("a")), c.turns) }));
     };
     const handle = await backend.watchBotChat(bot, (e) => {
+      if (e.type === "refused") {
+        // Final: the mirror stopped and won't retry. Say so in the chat; reopening it tries once more.
+        flush(); delete mirrors.current[bot.id];
+        const at = Date.now();
+        patchChat(bot.id, (c) => ({ ...c, turns: [...c.turns, { ...initialTurn(nextId("a")), status: "failed", error: `Live updates stopped: ${e.message}`, errorCode: e.reason, at, local: true }] }));
+        return;
+      }
       if (e.type === "resync") { flush(); void resyncChat(bot); return; }
       if (e.type === "turn") { flush(); queue.push(e); flush(); if (e.text) setPreview((p) => ({ ...p, [bot.id]: plain(e.text) })); touch(bot.id); return; }
       for (const a of e.actions) {
