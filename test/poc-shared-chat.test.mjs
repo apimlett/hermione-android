@@ -292,6 +292,74 @@ test('a transient JSON-RPC error during a turn reconnects instead of failing it'
   c.conn.close();
 });
 
+// Hermes answers `runtime_draining` (code 4001, data.reason) while its owner restarts: nothing new was
+// admitted, and the same request answers once the successor is up (hermes_cli/gateway_owner_restart.py).
+test('a gateway restart (the re-attach answered runtime_draining) backs off and re-attaches: the turn keeps its key and settles', async () => {
+  let resumes = 0;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume' && ++resumes > 1 && resumes <= 3) return { error: 'runtime_draining' };
+    if (method === 'prompt.submit') { s.after = () => { g.publish('message.start', {}, stamp('k20')); s.drop(); }; return receipt('k20'); }
+    if (method === 'prompt.receipt') return receipt('k20', { status: 'terminal', outcome: 'completed', result: { final_response: 'done after the restart' } });
+  } });
+  const c = open(g);
+  c.send('long task', 'k20');
+  await pause(80);
+  assert.ok(!c.events.some(e => e.type === 'refused'), 'a restart is not a refusal');
+  assert.equal(c.conn.closed, false);
+  assert.ok(!c.turns().some(t => /Live updates stopped/.test(t.error ?? '')));
+  assert.deepEqual([c.turn('a-k20').status, c.turn('a-k20').text], ['completed', 'done after the restart']);
+  assert.deepEqual(g.sent.filter(f => f.method === 'prompt.submit').map(f => f.params.submission_id), ['k20'], 'admitted once, never sent again');
+  c.conn.close();
+});
+
+test('a restart that outlasts the retry budget gives the turn up as connection_lost (Retry reuses its key); the receipt settles it once Hermes is back', async () => {
+  let draining = false;
+  const g = gateway({ answer: (method, params, s) => {
+    if (method === 'session.resume' && draining) return { error: 'runtime_draining' };
+    if (method === 'prompt.submit') { s.after = () => { draining = true; s.drop(); }; return receipt('k21'); }
+    if (method === 'prompt.receipt') return receipt('k21', { status: 'terminal', outcome: 'completed', result: { final_response: 'finished by the successor' } });
+  } });
+  const c = open(g);
+  c.send('long task', 'k21');
+  await pause(80);
+  assert.deepEqual([c.turn('a-k21').status, c.turn('a-k21').errorCode], ['failed', 'connection_lost'], 'provisional, so Retry reuses the key');
+  assert.equal(c.conn.closed, false, 'the connection keeps trying');
+  draining = false;
+  await pause(60);
+  assert.deepEqual([c.turn('a-k21').status, c.turn('a-k21').text], ['completed', 'finished by the successor']);
+  assert.ok(!c.events.some(e => e.type === 'refused'));
+  assert.equal(g.sent.filter(f => f.method === 'prompt.submit').length, 1);
+  c.conn.close();
+});
+
+test('a send refused while Hermes restarts (runtime_draining, runtime_retired) is sent again with the same key until it is admitted', async () => {
+  for (const reason of ['runtime_draining', 'runtime_retired']) {
+    let submits = 0;
+    const g = gateway({ answer: (method, params) => {
+      if (method === 'prompt.submit' && ++submits <= 2) return { error: reason };
+      if (method === 'prompt.submit') return receipt(params.submission_id);
+    } });
+    const c = open(g);
+    c.send('hello', 'k22');
+    await pause(80);
+    assert.deepEqual(g.sent.filter(f => f.method === 'prompt.submit').map(f => f.params.submission_id), ['k22', 'k22', 'k22'], reason);
+    assert.deepEqual([c.turn('a-k22').status, c.turn('a-k22').runId], ['streaming', 'adm-k22'], reason);
+    assert.ok(!c.events.some(e => e.type === 'submitFailed' || e.type === 'refused'), reason);
+    // A retired owner's connection is stale (gateway/session_authorities.py require_serving): the send
+    // goes again on a new one, which reaches its successor. A draining owner keeps the connection.
+    assert.equal(g.sockets.length, reason === 'runtime_retired' ? 3 : 1, reason);
+    c.conn.close();
+  }
+  // Refused for longer than the retry budget: given up on as connection_lost, so Retry reuses the key.
+  const g = gateway({ answer: (method) => method === 'prompt.submit' ? { error: 'runtime_draining' } : undefined });
+  const c = open(g);
+  c.send('hello', 'k23');
+  await pause(80);
+  assert.deepEqual([c.turn('a-k23').status, c.turn('a-k23').errorCode], ['failed', 'connection_lost']);
+  assert.equal(g.sent.filter(f => f.method === 'prompt.submit').length, 3, 'one try per step of the backoff');
+  c.conn.close();
+});
+
 test('a re-attach whose resume lands on a new segment (first compaction: old tip == root) counts as moved', async () => {
   const sock = { request: async (method) => method === 'session.events.since'
     ? { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 3 }

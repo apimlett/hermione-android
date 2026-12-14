@@ -91,6 +91,13 @@ export class GatewayRpcError extends Error {
 export class BotChatRefused extends GatewayRpcError {
   constructor(reason: string, detail: string) { super(reason, detail); this.name = "BotChatRefused"; }
 }
+/** Refusals that mean "not now", not "no": Hermes's owner is restarting (`runtime_draining`, or a
+ *  `runtime_retired` authority whose connection is stale; the classic CLI's OWNER_RESTART_REASONS,
+ *  hermes_cli/gateway_owner_restart.py), or its store is briefly busy (`storage_unavailable`, which
+ *  Hermes's own HTTP routes answer 503 for). The request is left intact: the same submission key
+ *  answers with whatever it admitted once the owner is back. */
+const RETRY_LATER = new Set(["runtime_draining", "runtime_retired", "storage_unavailable"]);
+export const retryLater = (e: unknown): boolean => e instanceof GatewayRpcError && !(e instanceof BotChatRefused) && RETRY_LATER.has(e.reason);
 class SocketClosed extends Error {}
 const notBotChat = (e: unknown) => e instanceof GatewayRpcError && e.reason === "not_bot_chat";
 

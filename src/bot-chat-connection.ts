@@ -12,7 +12,7 @@
 // keys is the phone's own turn (the CLI's mark_own, hermes_cli/gateway_connection.py).
 import type { ApprovalChoice } from "./chat-model";
 import { emptySync, generationOf, ownRunning, ownUnsettled, type ChatState, type SyncEvent } from "./chat-sync";
-import { attachBotChat, type BotChatIds, DEFAULT_BACKOFF, GatewayRpcError, GatewaySocket, SHARED_CHAT_CLIENT, type SharedChatOptions } from "./gateway-chat";
+import { attachBotChat, type BotChatIds, DEFAULT_BACKOFF, GatewayRpcError, GatewaySocket, retryLater, SHARED_CHAT_CLIENT, type SharedChatOptions } from "./gateway-chat";
 import type { TurnInput } from "./run-stream";
 
 export type BotChatHost = { dispatch(ev: SyncEvent): void; chat(): ChatState | undefined };
@@ -44,8 +44,9 @@ export class BotChatConnection implements BotChatHandle {
   private ids: BotChatIds;
   private epoch: string | undefined;
   private lastSeq = 0;
-  /** Sends without a receipt yet; after a drop they're submitted again with the same key (Hermes keeps one admission). */
-  private outbox: { turnId: string; text: string; key: string; inFlight: boolean }[] = [];
+  /** Sends without a receipt yet; after a drop they're submitted again with the same key (Hermes keeps one admission).
+   *  `tries`: how often Hermes answered it "not now" (restarting). */
+  private outbox: { turnId: string; text: string; key: string; inFlight: boolean; tries: number }[] = [];
   private wake: (() => void) | null = null;
   /** Connect failures in a row, and whether the phone's own turns were already given up on for them. */
   private failures = 0;
@@ -82,7 +83,7 @@ export class BotChatConnection implements BotChatHandle {
       } catch (e) {
         this.sock?.close(); // a half-attached socket is never reused
         if (this.closed) return;
-        if (e instanceof GatewayRpcError) {
+        if (e instanceof GatewayRpcError && !retryLater(e)) {
           // A refusal, not a dropped connection (a stale id was already looked up again in
           // attachBotChat): retrying would repeat it forever, so stop and say why.
           this.closed = true; this.live = false; this.rejectWaiting(new Error(e.detail || e.reason));
@@ -90,6 +91,8 @@ export class BotChatConnection implements BotChatHandle {
           this.host.dispatch({ type: "refused", reason: e.reason, message: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the Bot Chat (${e.reason}).` });
           return;
         }
+        // Dropped, unreachable, or Hermes restarting (it refuses the attach until its successor is up):
+        // attach again after a wait.
         this.failures++;
         if (!this.bg && !this.lost && this.failures >= backoff.length && this.ownBusy()) {
           // The phone's own turns can't wait any longer: they fail as connection_lost (Retry reuses the
@@ -172,6 +175,7 @@ export class BotChatConnection implements BotChatHandle {
   private flush() {
     const sock = this.sock;
     if (!this.live || !sock || sock.closed) return;
+    const backoff = this.o.backoff ?? DEFAULT_BACKOFF;
     for (const item of this.outbox) {
       if (item.inFlight) continue;
       item.inFlight = true;
@@ -184,8 +188,17 @@ export class BotChatConnection implements BotChatHandle {
       }, (e) => {
         item.inFlight = false;
         if (!(e instanceof GatewayRpcError)) return; // the socket dropped: sent again after the re-attach
+        if (retryLater(e) && ++item.tries < backoff.length) {
+          // Hermes is restarting: it took nothing new, and the same key answers with whatever it did take.
+          // Sent again after a wait; a retired owner's connection is stale, so on a new one.
+          if (e.reason === "runtime_retired") sock.close(); else setTimeout(() => this.flush(), backoff[item.tries - 1]);
+          return;
+        }
         this.outbox = this.outbox.filter((x) => x !== item);
-        this.host.dispatch({ type: "submitFailed", turnId: item.turnId, code: e.reason, error: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the message (${e.reason}).` });
+        // Still restarting when the retry budget ran out: given up on for now, as a lost connection is
+        // (Retry sends the same key again).
+        if (retryLater(e)) this.host.dispatch({ type: "submitFailed", turnId: item.turnId, code: "connection_lost", error: `Hermes is restarting and hasn't taken the message yet (${e.reason}). Retry sends it again.` });
+        else this.host.dispatch({ type: "submitFailed", turnId: item.turnId, code: e.reason, error: e.detail && e.detail !== e.reason ? e.detail : `Hermes refused the message (${e.reason}).` });
       });
     }
   }
@@ -200,7 +213,7 @@ export class BotChatConnection implements BotChatHandle {
     if (this.closed) { this.host.dispatch({ type: "submitFailed", turnId, code: "closed", error: "The Bot Chat connection is closed; reopen the chat and try again." }); return; }
     // Each send gets the whole retry budget, even during an outage that already gave up on an earlier one.
     if (!this.live) { this.failures = 0; this.lost = false; }
-    this.outbox.push({ turnId, text: input, key, inFlight: false });
+    this.outbox.push({ turnId, text: input, key, inFlight: false, tries: 0 });
     this.wake?.();
     this.flush();
   }

@@ -392,6 +392,19 @@ test('a turn Hermes itself ended stays ended, even if an attach\'s pending rows 
   assert.equal(c.find('m-adm-d').text, 'done');
 });
 
+test('a send the connection gives up on as connection_lost (Hermes restarting) stays provisional, even when its key already names an admission', () => {
+  const c = chat([...history]);
+  // A same-key Retry whose admission Hermes still lists: the send links to it at once.
+  c.info(c.row('adm-p', { input_id: 'k1', client: { name: 'hermione-android', kind: 'mobile' }, text: 'mine', execution_generation: 5 }));
+  mine(c);
+  assert.equal(c.find('a1').runId, 'adm-p');
+  c.on({ type: 'submitFailed', turnId: 'a1', code: 'connection_lost', error: 'Hermes is restarting' });
+  assert.deepEqual([c.find('a1').status, c.find('a1').errorCode], ['failed', 'connection_lost']);
+  assert.deepEqual(ownUnsettled(c.state), ['adm-p'], 'the next attach still asks its receipt');
+  c.frame('message.delta', { text: 'still going' }, st('adm-p', 5));
+  assert.deepEqual([c.find('a1').status, c.find('a1').text], ['streaming', 'still going'], 'a frame of it revives it');
+});
+
 test('a turn given up as connection_lost that Hermes finished unseen ends from its receipt, or gives way to history', () => {
   const c = chat([...history]);
   mine(c, 'a1', 'k1', 'long task');

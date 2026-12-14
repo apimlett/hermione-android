@@ -447,7 +447,8 @@ export function reduceChat(chat: ChatState, ev: SyncEvent, freshId: () => string
     case "attached": d.attached(ev.snapshot, ev.fresh, ev.gap, ev.backfill); break;
     case "submit": d.submit(ev.turnId, ev.key); break;
     case "admitted": d.admitted(ev.turnId, ev.receipt); break;
-    case "submitFailed": d.failOwn(ev.turnId, "failed", ev.code, ev.error); break;
+    // connection_lost: the connection gave up on it alone (Hermes kept restarting), so it stays provisional.
+    case "submitFailed": d.failOwn(ev.turnId, "failed", ev.code, ev.error, ev.code !== "connection_lost"); break;
     case "receipt": d.receipt(ev.admissionId, ev.receipt); break;
     case "lost": d.lost(ev.error); break;
     case "refused": d.refused(ev.reason, ev.message); break;
