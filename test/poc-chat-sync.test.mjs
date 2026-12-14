@@ -132,7 +132,8 @@ test('reconnect without replay: turns that ended while away end, running ones co
   assert.ok(c.effects.some(e => e.type === 'loadHistory'));
   c.on({ type: 'history', turns: [...history, { id: 'h3', role: 'user', text: 'deploy' }, { id: 'h4', role: 'assistant', text: 'whole reply', steps: [], status: 'completed', prompt: 'deploy' }, { id: 'h5', role: 'user', text: 'deploy' }] });
   // The ended turn takes its stored form; the running one stays after history, without repeating its prompt.
-  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'm-adm-still']);
+  // Stored rows keep the ids the chat showed them under (reactions stay).
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-gone', 'h4', 'mu-adm-still', 'm-adm-still']);
   c.frame('message.delta', { text: 'ning' }, st('adm-still'));
   assert.equal(c.find('m-adm-still').text, 'running');
 });
@@ -253,18 +254,20 @@ test('lagging history: a reload that doesn\'t have a just-finished reply yet kee
   assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-1', 'm-adm-1', 'u-a2', 'a2'], 'nothing the phone saw finish is dropped');
   const half = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'one', steps: [], status: 'completed' }];
   c.on({ type: 'history', turns: half });
-  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'u-a2', 'a2']);
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-1', 'm-adm-1', 'u-a2', 'a2']);
+  assert.equal(c.find('m-adm-1').status, 'completed');
   const full = [...half, { id: 'h5', role: 'user', text: 'second' }, { id: 'h6', role: 'assistant', text: 'two', steps: [], status: 'completed' }];
   c.on({ type: 'history', turns: full });
-  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-1', 'm-adm-1', 'u-a2', 'a2']);
+  assert.equal(c.turns().length, 6, 'each message once');
   c.on({ type: 'history', turns: full });
-  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'], 'stable');
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'mu-adm-1', 'm-adm-1', 'u-a2', 'a2'], 'stable');
 });
 
 test('a finished reply stored with other text gives way once history answers its prompt', () => {
   const shown = [...history, { id: 'mu-adm-1', role: 'user', text: 'first', mirrorOf: 'adm-1' }, { id: 'm-adm-1', role: 'assistant', text: 'half', steps: [], status: 'completed', runId: 'adm-1', mirrored: true, prompt: 'first' }];
   const reloaded = [...history, { id: 'h3', role: 'user', text: 'first' }, { id: 'h4', role: 'assistant', text: 'whole reply', steps: [], status: 'completed' }];
-  assert.deepEqual(mergeHistory(reloaded, shown).map(t => t.id), ['h1', 'h2', 'h3', 'h4']);
+  assert.deepEqual(mergeHistory(reloaded, shown).map(t => t.id), ['h1', 'h2', 'mu-adm-1', 'h4']);
   // An older, already shown "first" doesn't count: history must answer the prompt after what the chat had.
   const repeat = [...reloaded, { id: 'mu-adm-2', role: 'user', text: 'first', mirrorOf: 'adm-2' }, { id: 'm-adm-2', role: 'assistant', text: 'again', steps: [], status: 'completed', runId: 'adm-2', mirrored: true, prompt: 'first' }];
   assert.deepEqual(mergeHistory(reloaded, repeat).map(t => t.id), ['h1', 'h2', 'h3', 'h4', 'mu-adm-2', 'm-adm-2']);
@@ -274,7 +277,7 @@ test('a history reload keeps phone-only notes, failed and cancelled replies, and
   const local = { id: 'a-local', role: 'assistant', text: 'model: x', steps: [], status: 'completed', local: true };
   const failed = { id: 'm-adm-f', role: 'assistant', text: '', steps: [], status: 'failed', error: 'boom', runId: 'adm-f', mirrored: true };
   const shown = [...history, { id: 'mu-adm-f', role: 'user', text: 'try', mirrorOf: 'adm-f' }, failed, local];
-  assert.deepEqual(mergeHistory([...history, { id: 'h3', role: 'user', text: 'try' }], shown).map(x => x.id), ['h1', 'h2', 'h3', 'm-adm-f', 'a-local']);
+  assert.deepEqual(mergeHistory([...history, { id: 'h3', role: 'user', text: 'try' }], shown).map(x => x.id), ['h1', 'h2', 'mu-adm-f', 'm-adm-f', 'a-local']);
   const mineU = { id: 'u9', role: 'user', text: 'look', imageCount: 1 };
   const mineA = { id: 'a9', role: 'assistant', text: '', steps: [], status: 'failed', errorCode: 'attachments_unsupported', prompt: 'look' };
   assert.deepEqual(mergeHistory(history, [...history, mineU, mineA]).map(x => x.id), ['h1', 'h2', 'u9', 'a9']);
@@ -316,4 +319,66 @@ test("a reply's stream never spills into another run's reply opened after it, an
   assert.deepEqual(out.map(t => [t.text, t.status]), [['mine!', 'completed'], ['', 'streaming']]);
   const split = applyStream([{ ...mirrored, text: 'note' }], 'm-adm-x', [{ type: 'tool', phase: 'started', tool: 't' }], fresh);
   assert.deepEqual(split.map(t => t.mirrored), [true, true]);
+});
+
+test('a turn that ended only on the phone (lost connection, refusal) comes back to life when an attach finds it still running', () => {
+  const ring = (adm, gen) => [{ type: 'message.start', session_id: 'S', payload: {}, seq: 1, ...st(adm, gen) }, { type: 'message.delta', session_id: 'S', payload: { text: 'so far' }, seq: 2, ...st(adm, gen) }];
+  // The phone's own turn: lost, the chat closed and reopened while Hermes still runs it.
+  const c = chat([...history]);
+  mine(c);
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.on({ type: 'lost', error: 'gone' });
+  assert.equal(c.find('a1').errorCode, 'connection_lost');
+  c.attach({ last_sequence: 2, pending: [c.row('adm-p', { input_id: 'k1', execution_generation: 5 })] }, { fresh: true, backfill: ring('adm-p', 5) });
+  assert.deepEqual([c.find('a1').status, c.find('a1').text, c.find('a1').errorCode], ['streaming', 'so far', undefined]);
+  assert.equal(c.state.busy, true);
+  c.frame('message.complete', { text: 'all done', status: 'complete' }, st('adm-p', 5));
+  assert.deepEqual([c.find('a1').status, c.find('a1').text], ['completed', 'all done']);
+  assert.equal(c.state.busy, false);
+  // Another surface's reply ended by a refusal, then the chat reopened while it still runs.
+  const d = chat([...history]);
+  d.info(d.row('adm-d')); d.frame('message.start', {}, st('adm-d'));
+  d.on({ type: 'refused', reason: 'not_bot_chat', message: 'gone' });
+  d.attach({ last_sequence: 2, pending: [d.row('adm-d')] }, { fresh: true, backfill: ring('adm-d', 6) });
+  assert.equal(d.find('m-adm-d').status, 'streaming');
+  d.frame('message.complete', { text: 'fine', status: 'complete' }, st('adm-d'));
+  assert.deepEqual([d.find('m-adm-d').status, d.find('m-adm-d').text], ['completed', 'fine']);
+});
+
+test('a send lost before its receipt is still the phone\'s own when its row and frames turn up: never mirrored, it resumes', () => {
+  const c = chat([...history]);
+  mine(c);
+  c.on({ type: 'lost', error: 'gone' });
+  assert.equal(c.find('a1').errorCode, 'connection_lost');
+  c.info(c.row('adm-p', { input_id: 'k1', client: { kind: 'mobile' }, text: 'mine', execution_generation: 5 }));
+  c.frame('message.start', {}, st('adm-p', 5));
+  c.frame('message.delta', { text: 'back' }, st('adm-p', 5));
+  assert.ok(!c.turns().some(t => t.mirrored || t.mirrorOf), 'no "Continued on Mobile" copy');
+  assert.deepEqual([c.find('a1').runId, c.find('a1').status, c.find('a1').text], ['adm-p', 'streaming', 'back']);
+});
+
+test('a prompt-less reply (automation) and its sealed notes give way once history has a stored reply after them', () => {
+  const c = chat([...history]);
+  c.info(c.row('adm-a', { automation: true }));
+  c.frame('message.start', {}, st('adm-a'));
+  c.frame('message.interim', { text: 'checking' }, st('adm-a'));
+  c.frame('message.complete', { text: 'cron result', status: 'complete' }, st('adm-a'));
+  assert.ok(c.turns().filter(t => t.runId === 'adm-a').length >= 2);
+  c.on({ type: 'history', turns: [...history] });
+  assert.ok(c.turns().some(t => t.runId === 'adm-a'), 'kept while history lags');
+  c.on({ type: 'history', turns: [...history, { id: 'h3', role: 'assistant', text: 'cron result (stored)', steps: [], status: 'completed' }] });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'h3']);
+});
+
+test('a turn history stores keeps the id the chat showed it under, so its reaction stays', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'hello');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'started', execution_generation: 5 } });
+  c.frame('message.complete', { text: 'hi there', status: 'complete' }, st('adm-p', 5));
+  const stored = [...history, { id: 'h3', role: 'user', text: 'hello' }, { id: 'h4', role: 'assistant', text: 'hi there', steps: [], status: 'completed' }];
+  c.on({ type: 'history', turns: stored });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'a1']);
+  assert.equal(c.find('a1').status, 'completed');
+  c.on({ type: 'history', turns: stored });
+  assert.deepEqual(c.ids(), ['h1', 'h2', 'u-a1', 'a1'], 'stable across reloads');
 });

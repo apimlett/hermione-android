@@ -148,12 +148,25 @@ class Draft {
     const byKey = row?.input_id !== undefined ? this.sync.own[row.input_id] : undefined;
     if (byKey) {
       const t = this.turns.find((x): x is AssistantTurn => isA(x) && x.id === byKey);
-      if (t && !t.runId && t.status === "streaming") { this.link(t.id, adm); return this.turns.find((x): x is AssistantTurn => x.id === byKey && isA(x)); }
+      if (t && !t.runId) { this.link(t.id, adm); return this.turns.find((x): x is AssistantTurn => x.id === byKey && isA(x)); }
       if (t?.runId === adm) return t;
     }
     return this.turns.find((t): t is AssistantTurn => isA(t) && t.id === replyId(adm));
   }
   private running(adm: string) { return this.turns.some((t) => isA(t) && t.runId === adm && t.status === "streaming"); }
+  /** Ended only on the phone (its connection gave up, or a refusal) while Hermes still runs it. */
+  private provisional(adm: string) {
+    const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
+    return !!last && last.status === "failed" && last.errorCode === "connection_lost";
+  }
+  /** Hermes says the turn still runs: it runs here again (its last segment streams on). */
+  private revive(adm: string) {
+    this.sync.ended = this.sync.ended.filter((x) => x !== adm);
+    if (this.running(adm)) return;
+    const last = [...this.turns].reverse().find((t): t is AssistantTurn => isA(t) && t.runId === adm);
+    if (!last) return;
+    this.turns = this.turns.map((t) => (t === last ? { ...last, status: "streaming", error: undefined, errorCode: undefined, ...(last.text.trim() ? {} : { note: undefined }) } : t));
+  }
   /** A send whose receipt hasn't named its admission yet: unknown frames may be its own. */
   private awaitingReceipt() {
     const ids = new Set(Object.values(this.sync.own));
@@ -238,7 +251,7 @@ class Draft {
   private route(adm: string, ev: any) {
     if (this.sync.ended.includes(adm)) return;
     if (typeof ev.execution_generation === "number") this.sync.gens[adm] = ev.execution_generation;
-    if (this.anchor(adm)) { this.apply(adm, gatewayActions(ev, adm)); return; }
+    if (this.anchor(adm)) { if (this.provisional(adm)) this.revive(adm); this.apply(adm, gatewayActions(ev, adm)); return; }
     const row = this.sync.rows[adm];
     if (!row) {
       // Whose turn this is isn't known yet: hold its frames until its pending row (or the phone's own
@@ -273,7 +286,8 @@ class Draft {
         this.apply(t.runId, [{ type: "done", status: "completed" }]); stale = true;
       }
       for (const adm of running) {
-        if (!this.anchor(adm)) { const row = this.sync.rows[adm]; if (!row || this.sync.ended.includes(adm)) continue; this.begin(adm, row); }
+        if (!this.anchor(adm)) { const row = this.sync.rows[adm]; if (!row) continue; this.begin(adm, row); }
+        this.revive(adm); // Hermes runs it: whatever ended it on the phone (a lost connection, a refusal) is over
         this.rebuild(adm, snap, backfill);
       }
       if (gap || stale) this.effects.push({ type: "loadHistory" });
@@ -338,6 +352,7 @@ class Draft {
   }
   receipt(adm: string, receipt: any) {
     if (!this.anchor(adm)) return;
+    if (receipt?.status === "started" && this.provisional(adm)) this.revive(adm);
     if (typeof receipt?.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
     this.apply(adm, receiptActions(receipt));
   }
@@ -353,7 +368,11 @@ class Draft {
       .filter((t, _, all) => !t.runId || all.find((x) => x.runId === t.runId) === t);
   }
   lost(error: string) {
-    for (const t of this.ownLive()) this.failOwn(t.id, "failed", "connection_lost", error);
+    // Provisional: Hermes may still run these. Any sign that it does (a frame, an attach, a receipt) revives them.
+    const live = this.ownLive();
+    for (const t of live) this.failOwn(t.id, "failed", "connection_lost", error);
+    const runs = new Set(live.map((t) => t.runId).filter(Boolean));
+    this.sync.ended = this.sync.ended.filter((x) => !runs.has(x));
   }
   refused(reason: string, message: string) {
     this.sync.conn = "refused";
@@ -386,25 +405,31 @@ export function reduceChat(chat: ChatState, ev: SyncEvent, freshId: () => string
  *  history doesn't have yet stays, in place: notes, running turns, failed or cancelled ones, and finished
  *  ones whose stored rows haven't landed (a lagging reload never drops a reply the phone saw finish). A
  *  finished turn gives way only when history has its stored form, after the last row the chat already had
- *  before it: the same text, or its prompt's row answered by a reply. Later reloads converge on history. */
+ *  before it: the same text (it then keeps the id the chat showed it under), or its prompt's row answered by
+ *  a reply. Later reloads converge on history. */
 export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
   const pos = new Map(history.map((t, i) => [t.id, i]));
-  // History rows the chat hasn't shown by id, matched in order to the finished live turns they store.
   const known = new Set(shown.map((t) => t.id));
+  // Rows the chat already shows by id, and rows matched in order to the finished live turns they store
+  // (same text). A matched row keeps the id the chat showed it under (reactions and quotes key on it).
+  const taken = new Set(history.flatMap((t, i) => (known.has(t.id) ? [i] : [])));
+  const rows = [...history];
   const live = shown.filter((t) => !pos.has(t.id) && !t.local && !(isA(t) && t.status === "streaming"));
   let from = 0;
   for (const [i, row] of history.entries()) {
     if (known.has(row.id)) continue;
     const k = live.findIndex((t, j) => j >= from && t.role === row.role && textOf(t) === textOf(row));
-    if (k >= 0) { pos.set(live[k].id, i); from = k + 1; }
+    if (k < 0) continue;
+    const t = live[k];
+    rows[i] = { ...row, id: t.id, ...(t.role === "user" && t.via ? { via: t.via, mirrorOf: t.mirrorOf } : {}) } as Turn;
+    pos.set(t.id, i); taken.add(i); from = k + 1;
   }
-  const matched = new Set(pos.values());
   // Per shown turn: the last history row the chat already had before it. Its stored form can only come after.
   let last = -1;
   const floor = shown.map((t) => { const f = last; const p = pos.get(t.id); if (p !== undefined && p > last) last = p; return f; });
   const answered = (prompt: string, f: number) => history.some((t, k) => k >= f && t.role === "user" && textOf(t) === prompt.trim() && history[k + 1]?.role === "assistant");
   const covered = (t: AssistantTurn, f: number) => t.prompt !== undefined && t.prompt.trim()
-    ? answered(t.prompt, f) : history.some((x, k) => k > f && isA(x) && !matched.has(k));
+    ? answered(t.prompt, f) : history.some((x, k) => k > f && isA(x) && !taken.has(k));
   const keepReply = (t: AssistantTurn, f: number) => t.status !== "completed" || !covered(t, f);
   const keep = shown.map((t, i) => {
     if (pos.has(t.id)) return false;
@@ -416,14 +441,14 @@ export function mergeHistory(history: Turn[], shown: Turn[]): Turn[] {
     const replies = (end < 0 ? after : after.slice(0, end)).map((x) => [x, shown.indexOf(x)] as const).filter((e): e is readonly [AssistantTurn, number] => isA(e[0]) && !e[0].local);
     return replies.length ? replies.some(([r, j]) => !pos.has(r.id) && keepReply(r, floor[j])) : !answered(textOf(t), floor[i]);
   });
-  const out = [...history];
+  const out = [...rows];
   let pending: Turn[] = [];
   for (const [i, t] of shown.entries()) {
     if (keep[i]) { pending.push(t); continue; }
     const p = pos.get(t.id);
     if (p === undefined || !pending.length) continue;
     // Kept turns shown before a stored one go back before it.
-    out.splice(out.indexOf(history[p]), 0, ...pending); pending = [];
+    out.splice(out.indexOf(rows[p]), 0, ...pending); pending = [];
   }
   return [...out, ...pending];
 }

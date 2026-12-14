@@ -9,8 +9,8 @@ Verified with Node v24.20.0:
 ```bash
 npm ci --ignore-scripts --legacy-peer-deps   # regenerate node_modules; never copy it between machines
 npm run typecheck                            # tsc --noEmit: clean
-npm test                                     # 255 tests: 244 pass, 11 skipped (bridge integration), 0 fail
-HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test   # 255 tests: 255 pass
+npm test                                     # 259 tests: 248 pass, 11 skipped (bridge integration), 0 fail
+HERMES_BRIDGE_SRC=/path/to/hermione-bridge npm test   # 259 tests: 259 pass
 npm run test:poc                             # all pass
 ```
 
