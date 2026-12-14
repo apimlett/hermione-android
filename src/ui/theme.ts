@@ -47,14 +47,18 @@ export const colors = { ...light };
 export type ThemeMode = "light" | "dark";
 export function setTheme(mode: ThemeMode) {
   Object.assign(colors, mode === "light" ? light : dark);
-  for (const style of Object.values(type)) (style as { color: string }).color = colors.text;
-  type.label.color = colors.muted;
-  type.bodySm.color = colors.textSecondary;
-  type.caption.color = colors.dim;
-  type.eyebrow.color = colors.muted;
-  type.civic.color = colors.coral;
-  type.hero.color = colors.coral;
-  type.metric.color = colors.coral;
+  const tone: Partial<Record<keyof typeof type, string>> = {
+    label: colors.muted, bodySm: colors.textSecondary, caption: colors.dim, eyebrow: colors.muted,
+    civic: colors.coral, hero: colors.coral, metric: colors.coral,
+  };
+  // Replace a style object when its colour changes, never mutate it: React Native skips a style
+  // object it has already applied (same reference), so an in-place change would never reach the
+  // screen. Same colour keeps the same object, so the per-render call stays free.
+  const styles = type as Record<string, { color: string }>;
+  for (const name of Object.keys(type) as (keyof typeof type)[]) {
+    const color = tone[name] ?? colors.text;
+    if (styles[name].color !== color) styles[name] = { ...styles[name], color };
+  }
 }
 
 /** Square-ish, flat. Only the bot avatars stay soft; pills are reserved for dots and switches. */
