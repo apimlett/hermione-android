@@ -2,7 +2,7 @@
 // number, the mono tagline, the editorial angle and PLAN / ANALYSE / CREATE / OPERATE. Shown while
 // the app loads and, on first run, with the two ways in. Purely editorial: no state of its own.
 import type { ReactNode } from "react";
-import { Platform, Text, View, useWindowDimensions } from "react-native";
+import { Platform, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Path } from "react-native-svg";
 import { colors, font, layout, type } from "./theme";
@@ -25,15 +25,18 @@ export function Cover({ children }: { children?: ReactNode }) {
   const em = Platform.OS === "android" ? 0.5 : 0.74;
   const word = Math.min(inner / (5 * em), height * 0.2);
   const angle = Math.min(inner * 0.62, height * 0.24);
+  // Scrolls only when it must: with large text on a short screen the entry buttons stay reachable.
+  // The wordmark and index number are artwork sized from the window, so they ignore the font scale.
   return (
-    <View accessible={!children} accessibilityLabel="Hermione. Autonomous agents under your control." style={{ flex: 1, backgroundColor: colors.canvas, paddingTop: insets.top + 24, paddingBottom: insets.bottom + 20, paddingHorizontal: layout.gutter }}>
+    <ScrollView style={{ flex: 1, backgroundColor: colors.canvas }} contentContainerStyle={{ flexGrow: 1, paddingTop: insets.top + 24, paddingBottom: insets.bottom + 20, paddingHorizontal: layout.gutter }} keyboardShouldPersistTaps="handled">
+    <View accessible={!children} accessibilityLabel="Hermione. Autonomous agents under your control." style={{ flex: 1 }}>
       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start" }}>
         <Text style={[type.eyebrow, { color: colors.text, lineHeight: 17 }]}>{"Autonomous\nagents\nunder\nyour\ncontrol"}</Text>
-        <Text style={{ fontFamily: font.display, fontWeight: "700", fontSize: 44, lineHeight: 46, color: colors.coral }}>01</Text>
+        <Text allowFontScaling={false} style={{ fontFamily: font.display, fontWeight: "700", fontSize: 44, lineHeight: 46, color: colors.coral }}>01</Text>
       </View>
       <View accessibilityRole="header" style={{ marginTop: 14 }}>
-        <Text numberOfLines={1} adjustsFontSizeToFit ellipsizeMode="clip" style={{ fontFamily: font.display, fontWeight: "700", fontSize: word, lineHeight: word * 0.9, color: colors.coral, includeFontPadding: false }}>HER</Text>
-        <Text numberOfLines={1} adjustsFontSizeToFit ellipsizeMode="clip" style={{ fontFamily: font.display, fontWeight: "700", fontSize: word, lineHeight: word * 0.9, color: colors.coral, includeFontPadding: false }}>MIONE</Text>
+        <Text allowFontScaling={false} numberOfLines={1} adjustsFontSizeToFit ellipsizeMode="clip" style={{ fontFamily: font.display, fontWeight: "700", fontSize: word, lineHeight: word * 0.9, color: colors.coral, includeFontPadding: false }}>HER</Text>
+        <Text allowFontScaling={false} numberOfLines={1} adjustsFontSizeToFit ellipsizeMode="clip" style={{ fontFamily: font.display, fontWeight: "700", fontSize: word, lineHeight: word * 0.9, color: colors.coral, includeFontPadding: false }}>MIONE</Text>
       </View>
       <View style={{ height: 1, backgroundColor: colors.coral, marginTop: 16 }} />
       <View style={{ flex: 1, flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between", marginTop: 16 }}>
@@ -44,5 +47,6 @@ export function Cover({ children }: { children?: ReactNode }) {
       </View>
       {children ? <View style={{ gap: 12, marginTop: 24 }}>{children}</View> : null}
     </View>
+    </ScrollView>
   );
 }
