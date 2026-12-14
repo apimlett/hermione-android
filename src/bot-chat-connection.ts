@@ -24,7 +24,8 @@ export type BotChatHandle = {
   stop(runId: string): Promise<unknown>;
   steer(runId: string, text: string): Promise<void>;
   /** The app went to the background (true) or came back. In the background the socket is paused unless
-   *  the phone's own turn is in flight; it then keeps it quietly (no reconnecting state, no budget). */
+   *  the phone's own turn is in flight or a request (an answer tapped on a notification) needs it; it then
+   *  keeps it quietly (no reconnecting state, no budget), and pauses again once nothing does. */
   background(on: boolean): void;
   close(): void;
   /** Closed for good (closed by the app, or the Bot Chat was refused): reopening the chat opens a new one. */
@@ -50,6 +51,8 @@ export class BotChatConnection implements BotChatHandle {
   private failures = 0;
   private lost = false;
   private waiting: { resolve: () => void; reject: (e: Error) => void }[] = [];
+  /** Requests waiting for the socket or in flight on it (an approval tapped on a notification, say). */
+  private using = 0;
 
   constructor(private o: SharedChatOptions, root: string, private host: BotChatHost) {
     this.ids = { root, tip: root };
@@ -58,6 +61,8 @@ export class BotChatConnection implements BotChatHandle {
   start() { void this.loop(); return this; }
 
   private ownBusy() { return this.outbox.length > 0 || ownRunning(this.host.chat()).length > 0 || !!this.host.chat()?.busy; }
+  /** What keeps the socket in the background: the phone's own turn in flight, or a request. */
+  private needed() { return this.ownBusy() || this.using > 0; }
 
   private sleep(ms: number) {
     return new Promise<void>((r) => {
@@ -69,7 +74,7 @@ export class BotChatConnection implements BotChatHandle {
   private async loop() {
     const backoff = this.o.backoff ?? DEFAULT_BACKOFF;
     while (!this.closed) {
-      if (this.bg && !this.ownBusy()) { await this.sleep(60_000); continue; }
+      if (this.bg && !this.needed()) { await this.sleep(60_000); continue; }
       try {
         const sock = await this.connect();
         this.failures = 0; this.lost = false;
@@ -96,7 +101,7 @@ export class BotChatConnection implements BotChatHandle {
       this.live = false;
       if (this.closed) return;
       if (!this.bg) this.host.dispatch({ type: "status", status: "reconnecting" });
-      if (this.bg && !this.ownBusy()) continue;
+      if (this.bg && !this.needed()) continue;
       await this.sleep(backoff[Math.min(Math.max(this.failures - 1, 0), backoff.length - 1)]);
     }
   }
@@ -199,20 +204,30 @@ export class BotChatConnection implements BotChatHandle {
     this.flush();
   }
 
-  /** A request on the live socket; while it's re-attaching, waits up to one request deadline for it. */
+  /** A request on the live socket; while it's re-attaching (or paused in the background, which it connects
+   *  for), waits up to one request deadline for it. */
   private async request<T = any>(method: string, params: Record<string, unknown>): Promise<T> {
     if (this.closed) throw new Error("The Bot Chat connection is closed.");
-    if (!this.live) {
-      this.wake?.();
-      await new Promise<void>((resolve, reject) => {
-        const w = { resolve: () => { clearTimeout(t); resolve(); }, reject: (e: Error) => { clearTimeout(t); reject(e); } };
-        const t = setTimeout(() => { this.waiting = this.waiting.filter((x) => x !== w); reject(new Error("Not connected to Hermes right now; try again in a moment.")); }, this.o.requestMs ?? 20000);
-        this.waiting.push(w);
-      });
-    }
-    return this.sock!.request<T>(method, { session_id: this.ids.tip, ...params });
+    this.using++;
+    try {
+      if (!this.live) {
+        this.wake?.();
+        await new Promise<void>((resolve, reject) => {
+          const w = { resolve: () => { clearTimeout(t); resolve(); }, reject: (e: Error) => { clearTimeout(t); reject(e); } };
+          const t = setTimeout(() => { this.waiting = this.waiting.filter((x) => x !== w); reject(new Error("Not connected to Hermes right now; try again in a moment.")); }, this.o.requestMs ?? 20000);
+          this.waiting.push(w);
+        });
+      }
+      return await this.sock!.request<T>(method, { session_id: this.ids.tip, ...params });
+    } finally { this.using--; this.pauseIfIdle(); }
   }
   private rejectWaiting(e: Error) { for (const w of this.waiting.splice(0)) w.reject(e); }
+  /** In the background with nothing that needs it: close the socket until something does. */
+  private pauseIfIdle() {
+    if (!this.bg || this.closed || this.needed()) return false;
+    this.live = false; this.sock?.close(); this.host.dispatch({ type: "status", status: "paused" });
+    return true;
+  }
 
   /** The generation Stop and Steer must name: the turn's own, never just whatever runs now. */
   private async generation(runId: string): Promise<number> {
@@ -245,7 +260,7 @@ export class BotChatConnection implements BotChatHandle {
 
   background(on: boolean) {
     this.bg = on;
-    if (on && !this.ownBusy()) { this.live = false; this.sock?.close(); this.host.dispatch({ type: "status", status: "paused" }); return; }
+    if (on && this.pauseIfIdle()) return;
     this.wake?.();
   }
 

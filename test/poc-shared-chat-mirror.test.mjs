@@ -337,3 +337,22 @@ test('in the background a connection carrying the phone\'s own turn stays open, 
   assert.equal(c.turn('a-kb').status, 'completed');
   c.conn.close();
 });
+
+test('an approval answered from a notification while the connection is paused in the background is sent, then it pauses again', async () => {
+  const g = gateway();
+  const c = open(g, { requestMs: 300 });
+  try {
+    await pause();
+    g.foreignTurn('adm-n', 'deploy', { frames: ['start', 'approval:p-7'] });
+    await pause();
+    c.conn.background(true);
+    await pause();
+    assert.equal(g.sockets[0].readyState, 3, 'paused');
+    // "Allow once" on the notification: the app stays in the background.
+    await c.conn.approve('adm-n', 'p-7', 6, 'once');
+    assert.deepEqual(g.sent.find(f => f.method === 'approval.respond').params, { session_id: BOT, execution_generation: 6, prompt_id: 'p-7', choice: 'once' });
+    await pause();
+    assert.equal(g.sockets.length, 2);
+    assert.equal(g.sockets[1].readyState, 3, 'paused again once it is answered');
+  } finally { c.conn.close(); }
+});
