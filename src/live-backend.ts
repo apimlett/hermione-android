@@ -13,7 +13,9 @@ import {
 } from "./backend";
 import { BridgeClient, BridgeError } from "./bridge";
 import { bridgeTarget, type HermesConfig } from "./config";
-import { HermesClient, HermesError } from "./hermes";
+import { HermesClient, HermesError, type ChatClient } from "./hermes";
+import { deferredChat, GatewayChatClient, type SharedChatOptions, type SocketFactory } from "./gateway-chat";
+import { BotChatConnection, type BotChatHandle, type BotChatHost } from "./bot-chat-connection";
 import { saveLook, withLook } from "./appearance";
 import * as Store from "./secure";
 
@@ -43,9 +45,58 @@ export class LiveBackend implements Backend {
   kind = "live" as const;
   private bridge: BridgeClient | null;
   private problem: string | null = null;
-  constructor(private cfg: HermesConfig) {
+  /** Per profile: the shared Bot Chat's session id when the bridge relays it, null when it doesn't
+   *  (older bridge, or shared_chat off: the API-server chat is kept). */
+  private shared = new Map<string, Promise<string | null>>();
+  private sharedKnown = new Map<string, string | null>();
+  constructor(private cfg: HermesConfig, private opts: { socketFactory?: SocketFactory } = {}) {
     const t = bridgeTarget(cfg);
     this.bridge = t ? new BridgeClient({ ...t, cfClientId: cfg.cfClientId, cfClientSecret: cfg.cfClientSecret }) : null;
+  }
+
+  /** The shared conversation (docs/prd/shared-conversation.md): each bot's chat is its profile's
+   *  canonical "Bot Chat", the session Hermes Desktop and the Webapp show, reached through the
+   *  bridge's gateway relay. A missing Bot Chat or an unreachable gateway is an error: falling back
+   *  to a phone session would split the conversation again. */
+  private sharedChat(b: Bot): Promise<string | null> {
+    const bridge = this.bridge;
+    if (!bridge) return Promise.resolve(null);
+    let p = this.shared.get(b.profile);
+    if (!p) {
+      // The lineage root (`id`), not the current segment (`session_id`): the root survives compaction
+      // (Hermes resolves it to the tip on resume), a cached segment id goes stale.
+      p = bridge.botChat(b.profile).then((r) => r.id || r.session_id, (e) => {
+        if (e instanceof BridgeError && e.status === 404 && (e.code === "not_found" || e.code === "shared_chat_disabled")) return null;
+        // A profile the bridge's mobile scope doesn't allow: say so. Chatting through the API server instead
+        // would quietly start a separate conversation that Desktop and the Webapp don't show.
+        if (e instanceof BridgeError && e.status === 403 && e.code === "profile_denied")
+          throw Object.assign(new Error(`The bridge doesn't allow the "${b.profile}" profile, so this bot's shared Bot Chat can't be opened from the phone. Add the profile to the bridge's allowed profiles (mobile scope), or chat with this bot on Hermes Desktop.`), { status: 403, code: "profile_denied" });
+        throw e;
+      });
+      this.shared.set(b.profile, p);
+      p.then((v) => this.sharedKnown.set(b.profile, v), () => this.shared.delete(b.profile)); // errors are retried next time
+    }
+    return p;
+  }
+  /** The relay refused the cached id: forget it and look the Bot Chat up again. */
+  private async refreshSharedChat(b: Bot): Promise<string> {
+    this.shared.delete(b.profile);
+    this.sharedKnown.delete(b.profile);
+    const id = await this.sharedChat(b);
+    if (!id) throw Object.assign(new Error("The bridge no longer relays the shared Bot Chat."), { status: 404, code: "shared_chat_disabled" });
+    return id;
+  }
+  private sharedOptions(b: Bot): SharedChatOptions {
+    const t = bridgeTarget(this.cfg)!;
+    return { bridgeUrl: t.url, bridgeKey: t.key, profile: b.profile, socketFactory: this.opts.socketFactory,
+      cfClientId: this.cfg.cfClientId, cfClientSecret: this.cfg.cfClientSecret, resolve: () => this.refreshSharedChat(b) };
+  }
+  private gatewayChat(b: Bot): GatewayChatClient { return new GatewayChatClient(this.sharedOptions(b)); }
+  /** The open Bot Chat's one gateway connection (sending and mirroring); null when the bot's chat isn't
+   *  the shared Bot Chat. Rejects when the lookup fails (no Bot Chat, gateway down, profile not allowed). */
+  async openBotChat(b: Bot, host: BotChatHost): Promise<BotChatHandle | null> {
+    const sid = await this.sharedChat(b);
+    return sid ? new BotChatConnection(this.sharedOptions(b), sid, host).start() : null;
   }
   supports(f: BridgeFeature) { return this.bridge !== null && BRIDGE_FEATURES.includes(f); }
   notice() { return this.problem; }
@@ -139,7 +190,12 @@ export class LiveBackend implements Backend {
     return b;
   }
   async removeBot(id: string) { if (id === "default") return; await this.saveRoster((await this.roster()).filter((b) => b.id !== id)); }
-  chat(b: Bot) { return this.client(b); }
+  chat(b: Bot): ChatClient {
+    const known = this.sharedKnown.get(b.profile);
+    if (known) return this.gatewayChat(b);
+    if (known === null || !this.bridge) return this.client(b);
+    return deferredChat(async () => ((await this.sharedChat(b)) ? this.gatewayChat(b) : this.client(b)));
+  }
   async listWorkers(b: Bot, signal?: AbortSignal): Promise<import("./workers").WorkerSnapshot> {
     if (!this.bridge) return { capability: "unavailable", workers: [], hasMore: false, push: "blocked" };
     try { return await this.bridge.workers(b.profile, signal); }
@@ -157,6 +213,8 @@ export class LiveBackend implements Backend {
    *  title is taken by a row we can't see, or the Bot Chat refused phone turns before, a phone session
    *  "<name> · Hermes Mobile" (suffixed on collision, untitled as a last resort). */
   async botChatSession(b: Bot, validateCached = true) {
+    const shared = await this.sharedChat(b);
+    if (shared) return shared;
     const c = this.client(b);
     const cached = await Store.getItem(CHAT_KEY(b.profile));
     if (cached && (!validateCached || await c.sessionExists(cached))) return cached;
@@ -175,12 +233,15 @@ export class LiveBackend implements Backend {
 
   /** The Bot Chat refused a phone turn (owned by another login/client): move this bot to a phone session. */
   async abandonBotChat(b: Bot) {
+    if (await this.sharedChat(b)) return; // the shared Bot Chat is never traded for a phone session
     await Store.setItem(OWN_KEY(b.profile), "1");
     await Store.deleteItem(CHAT_KEY(b.profile));
   }
   /** /new: a fresh session ("<name> · <date time>", untitled if that title is taken) becomes this
    *  bot's chat. Nothing on the server is renamed or archived. */
   async newBotChat(b: Bot) {
+    if (await this.sharedChat(b))
+      throw new Error("This chat is the bot's Bot Chat, shared with Hermes Desktop and the Webapp. Starting a separate chat from the phone isn't available.");
     const c = this.client(b);
     const d = new Date(), p = (n: number) => String(n).padStart(2, "0");
     const title = `${(b.name || b.profile).trim()} · ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
@@ -217,6 +278,9 @@ export class LiveBackend implements Backend {
   }
   async createTopic(b: Bot, title: string) { await this.client(b).createSession(title); }
   async updateSession(b: Bot, id: string, patch: { title?: string; archived?: boolean }) {
+    // The root and, after a compaction, the current segment (which is what Topics & sessions lists).
+    if ((await this.sharedChat(b).catch(() => null)) === id || (await this.bridge?.botChat(b.profile).catch(() => null))?.session_id === id)
+      throw new Error("This is the canonical Bot Chat; its title is its identity in Hermes, so it isn't renamed or archived from the phone.");
     await this.client(b).call(`/api/sessions/${encodeURIComponent(id)}`, "PATCH", patch);
   }
   async listSessions(b: Bot): Promise<SessionInfo[]> {
@@ -331,6 +395,9 @@ export class LiveBackend implements Backend {
     const run = async (sid: string) => {
       try { return await bridge.runCommand(b.profile, sid, command); } catch (e) { throw commandError(e); }
     };
+    // The shared chat's id is its lineage root; Hermes runs commands in its current segment.
+    if (sessionId && (await this.sharedChat(b).catch(() => null)) === sessionId)
+      sessionId = (await bridge.botChat(b.profile).catch(() => null))?.session_id || sessionId;
     try { return await run(sessionId); }
     catch (e) {
       if (!(e instanceof CommandError) || e.failure.kind !== "not_owned" || !profileWide) throw e;

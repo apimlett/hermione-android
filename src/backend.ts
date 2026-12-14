@@ -81,6 +81,10 @@ export interface Backend {
   /** `validateCached: false` skips a round-trip existence check; callers that fetch messages should
    *  use this fast path and recover a stale id from the message response. */
   botChatSession(b: Bot, validateCached?: boolean): Promise<string>;
+  /** Live, shared Bot Chat only: the chat's one gateway connection, which sends the phone's turns and
+   *  mirrors every other surface's (bot-chat-connection.ts; chat-sync.ts reduces its events into the
+   *  chat). Null when the bot's chat isn't the shared Bot Chat. */
+  openBotChat?(b: Bot, host: import("./bot-chat-connection").BotChatHost): Promise<import("./bot-chat-connection").BotChatHandle | null>;
   /** Live only: the profile's Bot Chat refused a phone turn; use a phone session from now on. */
   abandonBotChat?(b: Bot): Promise<void>;
   /** /new: start a fresh session for this bot's chat and chat there from now on. The old session

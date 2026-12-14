@@ -33,7 +33,7 @@ export function app(client, background = false) {
     './backend': {}, './chat-tools': { buildInput: x => x }, './notify': { notifyApproval: (...args) => notifications.push(args) }, './chat-model': model,
     './run-stream': { newRunKey: () => 'key' }, './ui/haptics': {}, './config': {},
     './demo-backend': { DemoBackend: class {} }, './live-backend': { LiveBackend: class { constructor() { return backend; } } },
-    './secure': {}, './notices': {}, './history-turns': {}, './files': {}, './slash': {}, './app-state-hooks': hooks,
+    './secure': {}, './notices': {}, './history-turns': {}, './chat-sync': { mergeHistory: (h) => h, reduceChat: (c) => ({ chat: c, effects: [] }) }, './files': {}, './slash': {}, './app-state-hooks': hooks,
   });
   const ctx = module.AppProvider({ children: null }).props.value;
   return { ctx, emit: a => callback(a), chats: () => chats, aborted: () => aborted, notifications };

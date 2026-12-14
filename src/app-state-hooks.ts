@@ -3,6 +3,7 @@ import type { Backend, Bot, CommandResult } from "./backend";
 import type { HermesConfig } from "./config";
 import { type AssistantTurn, type Turn, parseMessages } from "./chat-model";
 import { historyRefreshCanApply, loadTurns } from "./history-turns";
+import { mergeHistory, type SyncMeta } from "./chat-sync";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { splitFiles } from "./files";
 import { skillDisplay } from "./slash";
@@ -12,7 +13,9 @@ import { createStore, useStore } from "./store";
 import { faceMood, type FaceMood } from "./ui/face-state";
 import { activityLine } from "./ui/activity";
 
-export type BotChat = { sessionId?: string; turns: Turn[]; busy: boolean; loaded: boolean; error?: string };
+export type BotChat = { sessionId?: string; turns: Turn[]; busy: boolean; loaded: boolean; error?: string;
+  /** The shared Bot Chat's sync state (chat-sync.ts owns it); absent for an API-server chat. */
+  sync?: SyncMeta };
 export type Ctx = {
   ready: boolean; demo: boolean; config: HermesConfig | null; backend: Backend | null;
   bots: Bot[]; botsLoaded: boolean; botsError?: string; reloadBots: () => Promise<void>;
@@ -84,14 +87,14 @@ export async function syncChatState({ backend, bot, chats, patchChat, setPreview
   try {
     const sid = c.sessionId ?? (await backend.botChatSession(bot));
     const raw = await backend.chat(bot).messages(sid);
-    const { history, turns } = loadTurns(raw, turnsAtStart);
+    const { history, turns } = loadTurns(raw, turnsAtStart, bot.id);
     const now = chats()[bot.id];
     if (!historyRefreshCanApply(turnsAtStart, now?.turns, !!now?.busy)) return;
     const shown = (now?.turns ?? []).filter((t) => !t.local && (t.role === "user" || t.status === "completed"));
     const same = shown.length === history.length && history.every((m, i) => m.text === ((shown[i] as { raw?: string }).raw ?? shown[i].text));
     const missing = history.some((m, i) => m.role === "assistant" && turns[i]?.role === "assistant" && turns[i].steps.length && !(shown[i] as AssistantTurn | undefined)?.steps?.length);
     if (same && !missing) return;
-    patchChat(bot.id, (x) => ({ ...x, sessionId: sid, turns, error: undefined }));
+    patchChat(bot.id, (x) => ({ ...x, sessionId: sid, turns: mergeHistory(turns, x.turns), error: undefined }));
     const last = history[history.length - 1];
     if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
   } catch {}

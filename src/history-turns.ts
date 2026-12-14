@@ -8,18 +8,21 @@ import { stepsFromHistory, withKeptSteps } from "./steps-from-history";
 
 let seq = 0;
 const nextId = (p: string) => `${p}${Date.now().toString(36)}${(seq++).toString(36)}`;
+/** A stored row's turn id: stable across reloads when the server names the row (dedupe by message id).
+ *  Row ids are per profile, so `scope` (the bot) keeps two chats' ids apart (reactions key on them). */
+const rowTurnId = (m: HistoryMessage, p: string, scope: string) => (m.id ? `h${scope ? `${scope}:` : ""}${m.id}` : nextId(p));
 
-export const toTurns = (history: HistoryMessage[], steps: Step[][] = []): Turn[] => {
+export const toTurns = (history: HistoryMessage[], steps: Step[][] = [], scope = ""): Turn[] => {
   let prompt: string | undefined;
   return history.map((m, i) => {
     if (m.role === "user") {
-      if (isGatewayNotice(m.text)) { prompt = undefined; const n = parseNotice(m.text); return { id: nextId("u"), role: "user", text: n.title, raw: m.text, notice: n, at: m.at }; }
+      if (isGatewayNotice(m.text)) { prompt = undefined; const n = parseNotice(m.text); return { id: rowTurnId(m, "u", scope), role: "user", text: n.title, raw: m.text, notice: n, at: m.at }; }
       prompt = m.text;
       const { text, files } = splitFiles(m.text);
-      return { id: nextId("u"), role: "user", text: tidyEscapes(text), at: m.at, ...(text !== m.text ? { raw: m.text } : {}), ...(files.length ? { files } : {}), ...(m.images ? { imageCount: m.images } : {}) };
+      return { id: rowTurnId(m, "u", scope), role: "user", text: tidyEscapes(text), at: m.at, ...(text !== m.text ? { raw: m.text } : {}), ...(files.length ? { files } : {}), ...(m.images ? { imageCount: m.images } : {}) };
     }
     const text = tidyEscapes(m.text);
-    return { ...initialTurn(nextId("a")), text, steps: steps[i] ?? [], status: "completed", at: m.at, prompt, ...(text !== m.text ? { raw: m.text } : {}) };
+    return { ...initialTurn(rowTurnId(m, "a", scope)), text, steps: steps[i] ?? [], status: "completed", at: m.at, prompt, ...(text !== m.text ? { raw: m.text } : {}) };
   });
 };
 
@@ -41,8 +44,10 @@ export function historyRefreshCanApply(startedWith: Turn[], current: Turn[] | un
   return !busy && current === startedWith;
 }
 
-export const loadTurns = (raw: unknown, shown: Turn[] = []) => {
+export const loadTurns = (raw: unknown, shown: Turn[] = [], scope = "") => {
   const history = parseMessages(raw);
-  const turns = toTurns(history, keptSteps(shown, history, stepsFromHistory(raw)));
-  return { history, turns: preserveHistoryIds(turns, shown) };
+  const turns = toTurns(history, keptSteps(shown, history, stepsFromHistory(raw)), scope);
+  // A row the server names keeps its own id (the shared chat merges by it); only unnamed rows borrow a shown id.
+  const kept = preserveHistoryIds(turns, shown);
+  return { history, turns: turns.map((t, i) => (history[i].id ? t : kept[i])) };
 };

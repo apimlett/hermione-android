@@ -100,6 +100,11 @@ export class BridgeClient {
 
   memory(profile: string) { return this.req<BridgeMemory>("GET", this.p(profile, "/memory")); }
 
+  /** The profile's canonical "Bot Chat" (bridge with shared_chat on): 404 not_found on an older bridge,
+   *  404 shared_chat_disabled when it's off, 404 bot_chat_missing when the profile has none yet. */
+  botChat(profile: string) {
+    return this.req<{ session_id: string; id: string; title: string; transport: string; socket: string }>("GET", this.p(profile, "/bot-chat"));
+  }
   /** Hermes's command list for the profile (bridge 0.4+: GET /v1/profiles/<p>/commands). */
   commands(profile: string) { return this.req<{ commands: BridgeCommand[]; plugin_commands?: string[] }>("GET", this.p(profile, "/commands")); }
   /** Run a slash command with Hermes's own handler in the gateway that owns the session (bridge 0.4+). */

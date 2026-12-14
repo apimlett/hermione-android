@@ -24,10 +24,19 @@ env = {"HERMES_BRIDGE_DASHBOARD_URL": dash, "HERMES_BRIDGE_KEY_FILE": str(d / "k
 gateway = (root / "tests" / "fake_gateway.py").exists()
 if gateway:
     from fake_gateway import FakeGateway  # noqa: E402
-    FakeGateway(d / "hermes").start()
+    fake_gateway = FakeGateway(d / "hermes")
+    fake_gateway.start()
     env["HERMES_BRIDGE_HERMES_HOME"] = str(d / "hermes")
+if os.environ.get("HM_SHARED_CHAT") == "1":  # the shared Bot Chat relay (bridge with relay.py)
+    env["HERMES_BRIDGE_SHARED_CHAT"] = "true"
+    env["HERMES_BRIDGE_ALLOWED_PROFILES"] = "default"  # the relay needs an explicit profile allowlist
 cfg = load(environ=env)
 httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Bridge(cfg)))
 threading.Thread(target=httpd.serve_forever, daemon=True).start()
 print(json.dumps({"bridge": f"http://127.0.0.1:{httpd.server_address[1]}", "key": KEY, "gateway": gateway}), flush=True)
-sys.stdin.read()
+# Test commands on stdin, one per line: "foreign" makes another surface (Desktop) send a turn into the
+# default profile's Bot Chat (fake_gateway.push_foreign_turn, when the package has it). EOF stops.
+for line in sys.stdin:
+    if line.strip() == "foreign" and gateway and hasattr(fake_gateway, "push_foreign_turn"):
+        fake_gateway.push_foreign_turn()
+        print(json.dumps({"pushed": "foreign"}), flush=True)

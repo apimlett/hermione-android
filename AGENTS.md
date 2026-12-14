@@ -6,7 +6,7 @@ This is the single source of agent context for this repository. [CLAUDE.md](CLAU
 
 A locally built Android client (React Native / Expo / TypeScript) for self-hosted Hermes agents. It's adapted from the MIT-licensed [suryavamsi6/hermes-app](https://github.com/suryavamsi6/hermes-app), based on `7d60fa80b306c0080b98de0b3051415fb4d2445e`. App name: `Hermione POC`. The committed application ID is a placeholder; `app.config.js` overrides it from `HERMIONE_ANDROID_PACKAGE`.
 
-- Chat goes directly to Hermes's Runs API (`/v1/runs`, `/api/sessions`). The code is in `src/hermes.ts` and `src/run-stream.ts`.
+- Chat goes to each profile's canonical **Bot Chat** over Hermes's gateway WebSocket (`hermes-gateway-v1`) when the bridge relays it (`src/gateway-chat.ts`; see [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md)), so the phone, Hermes Desktop and the Webapp share one conversation. Otherwise it goes directly to Hermes's Runs API (`/v1/runs`, `/api/sessions`): `src/hermes.ts` and `src/run-stream.ts`.
 - Management (profiles, routines, skills, MCP, plugins, memory, persona) goes through the optional [hermes-bridge](https://github.com/suryavamsi6/hermes-bridge) with Hermione's mobile scope. The client is in `src/bridge.ts`, and `src/live-backend.ts` uses it.
 - Connection policy is in `src/poc-policy.ts`: HTTPS `.ts.net` only, no credentials or query strings in URLs, and the bridge must be on the same host. Credentials live in SecureStore (`src/config.ts`, `src/secure.ts`).
 
@@ -14,7 +14,8 @@ A locally built Android client (React Native / Expo / TypeScript) for self-hoste
 
 1. [docs/DEVELOPMENT_HANDOFF.md](docs/DEVELOPMENT_HANDOFF.md): commands, provenance, modifications, verified and unverified functionality, release blockers.
 2. [POC_README.md](POC_README.md): POC scope, server connection and local build.
-3. [docs/prd/native-artefacts.md](docs/prd/native-artefacts.md): Android brief for the proposed artefact increment. The canonical PRD lives in the bridge repository at `docs/prd/native-artefacts.md`.
+3. [docs/prd/shared-conversation.md](docs/prd/shared-conversation.md): Android brief for the shared Bot Chat. The canonical PRD lives in the bridge repository at `docs/prd/shared-conversation.md`.
+4. [docs/prd/native-artefacts.md](docs/prd/native-artefacts.md): Android brief for the proposed artefact increment. The canonical PRD lives in the bridge repository at `docs/prd/native-artefacts.md`.
 
 [PLAN.md](PLAN.md), [TODO.md](TODO.md) and [README.md](README.md) are inherited from upstream. They describe the upstream maintainer's project (app ID `home.surya.hermesmobile`, EAS linkage, Funnel exposure, `keys/` signing). **Those rules don't apply here.** Where they conflict with this file, this file wins.
 

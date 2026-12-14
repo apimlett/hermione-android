@@ -14,6 +14,9 @@ import { LiveBackend } from "./live-backend";
 import * as Store from "./secure";
 import { isGatewayNotice, parseNotice, tidyEscapes } from "./notices";
 import { loadTurns, toTurns } from "./history-turns";
+import { mergeHistory, reduceChat, type SyncEffect, type SyncEvent } from "./chat-sync";
+import type { BotChatHandle } from "./bot-chat-connection";
+import type { ChatClient } from "./hermes";
 import { splitFiles, withFiles } from "./files";
 import { skillDisplay } from "./slash";
 import { AppCtx, EMPTY, flushDrafts, live, nextId, plain, raf, setChats, setDraft, setHappy, setLastAt, setPreview, setReactions, setUnread, slice, syncChatState, touch, waitForQueuedReply, retryReason, type BotChat, type Ctx } from "./app-state-hooks";
@@ -96,8 +99,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
           raw = await backend.chat(bot).messages(sessionId);
         }
         if (loadGeneration.current[bot.id] !== generation) return;
-        const { history, turns } = loadTurns(raw);
-        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: c.turns.length ? c.turns : turns, loaded: true, error: undefined }));
+        const { history, turns } = loadTurns(raw, [], bot.id);
+        // Merged by id with whatever the chat already shows (a send made before history arrived stays).
+        patchChat(bot.id, (c) => ({ ...c, sessionId, turns: mergeHistory(turns, c.turns), loaded: true, error: undefined }));
         const last = history[history.length - 1];
         if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
       } catch (e: any) { if (loadGeneration.current[bot.id] === generation) patchChat(bot.id, (c) => ({ ...c, loaded: true, error: String(e?.message ?? e) })); }
@@ -107,6 +111,98 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return task;
   }, [backend, patchChat]);
   useEffect(() => { bots.forEach((b) => void loadChat(b)); }, [bots]);
+  const appActive = useRef(true);
+  const recoverFromHistory = useCallback(async (bot: Bot, sid: string, prompt: string): Promise<string | undefined> => { if (!backend) return undefined; try { return recoverReply(parseMessages(await backend.chat(bot).messages(sid)), prompt); } catch { return undefined; } }, [backend]);
+
+  // The shared Bot Chat (docs/prd/shared-conversation.md, "Sync model v2"): one gateway connection per open
+  // chat sends the phone's turns and mirrors every other surface's; chat-sync's reducer is the only thing
+  // that turns its events into the chat. A connection stays while the chat is open, while the phone's own
+  // turn runs, or while a control (an answer, Stop, Steer) needs it. Connections belong to the backend that
+  // opened them: a new backend (a settings save, the demo switch) starts with none, the old ones close, and
+  // one still opening then closes as it opens, never kept or reused.
+  const { conns, opening, replaced } = useMemo(() => ({ conns: { current: {} as Record<string, BotChatHandle> },
+    opening: { current: {} as Record<string, Promise<BotChatHandle | null>> }, replaced: { current: false } }), [backend]);
+  useEffect(() => {
+    replaced.current = false; // (re)mounted: this backend's connections are the live ones
+    return () => { replaced.current = true; for (const h of Object.values(conns.current)) h.close(); conns.current = {}; opening.current = {}; };
+  }, [conns, opening, replaced]);
+  const holds = useRef<Record<string, number>>({});
+  const closeIfIdle = useCallback((botId: string) => {
+    const h = conns.current[botId];
+    if (h && active.current !== botId && !chats()[botId]?.busy && !holds.current[botId]) { h.close(); delete conns.current[botId]; }
+  }, [conns]);
+  const syncShared = useCallback(async (bot: Bot) => {
+    if (!backend) return;
+    try {
+      const sid = chats()[bot.id]?.sessionId ?? (await backend.botChatSession(bot));
+      const raw = await backend.chat(bot).messages(sid);
+      const { history, turns } = loadTurns(raw, chats()[bot.id]?.turns ?? [], bot.id);
+      // Merged by id into whatever the chat shows now: nothing that changed while it was read is lost.
+      patchChat(bot.id, (c) => ({ ...c, ...reduceChat(c, { type: "history", turns }, () => nextId("a")).chat, sessionId: sid, loaded: true, error: undefined }));
+      const last = history[history.length - 1];
+      if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }
+    } catch {}
+  }, [backend, patchChat]);
+  const ownDone = useCallback((bot: Bot, e: Extract<SyncEffect, { type: "done" }>) => {
+    if (e.status === "completed") { cheer(bot.id); if (active.current === bot.id && appActive.current) doneHaptic(); }
+    if (!appActive.current && (e.status === "completed" || e.status === "failed")) void notifyDone(bot, e.status === "completed" ? plain(e.text) || "Reply ready" : `Couldn't finish: ${e.error ?? "the run failed"}`, e.status === "failed");
+    if (active.current !== bot.id) setUnread((u) => ({ ...u, [bot.id]: (u[bot.id] ?? 0) + 1 }));
+    // A connection kept only for this turn closes now; in the background an idle one pauses.
+    setTimeout(() => { closeIfIdle(bot.id); if (!appActive.current) conns.current[bot.id]?.background(true); }, 0);
+  }, [cheer, closeIfIdle, conns]);
+  const sharedEffect = (bot: Bot, e: SyncEffect) => {
+    switch (e.type) {
+      case "loadHistory": void syncShared(bot); return;
+      case "approval": if (e.approval.kind !== "clarify" && !appActive.current) void notifyApproval(bot, e.turnId, e.approval); return;
+      case "settled": dismissApproval?.(bot, e.requestId); return; // answered here or elsewhere
+      case "preview": setPreview((p) => ({ ...p, [bot.id]: plain(e.text) })); touch(bot.id); return;
+      case "done": {
+        if (e.text) setPreview((p) => ({ ...p, [bot.id]: plain(e.text) }));
+        touch(bot.id);
+        // A connection_lost end is provisional: the next attach's receipt, or history, settles it (never a
+        // guess by prompt text, which an older identical prompt would answer).
+        if (e.own) ownDone(bot, e);
+      }
+    }
+  };
+  const sharedDispatch = (bot: Bot, ev: SyncEvent) => {
+    let effects: SyncEffect[] = [];
+    patchChat(bot.id, (c) => { const r = reduceChat(c, ev, () => nextId("a")); effects = r.effects; return { ...c, ...r.chat }; });
+    for (const e of effects) sharedEffect(bot, e);
+  };
+  const dispatchRef = useRef(sharedDispatch);
+  dispatchRef.current = sharedDispatch;
+  /** The bot's Bot Chat connection, opened if needed; null when its chat isn't the shared Bot Chat. */
+  const openShared = useCallback(async (bot: Bot): Promise<BotChatHandle | null> => {
+    if (!backend?.openBotChat || bot.needsKey) return null;
+    if (conns.current[bot.id]?.closed) delete conns.current[bot.id]; // refused: reopening tries once more
+    if (conns.current[bot.id]) return conns.current[bot.id];
+    let p = opening.current[bot.id];
+    if (!p) {
+      const opened = backend.openBotChat(bot, { dispatch: (ev) => dispatchRef.current(bot, ev), chat: () => chats()[bot.id] });
+      p = opened;
+      opening.current[bot.id] = opened;
+      opened.then((h) => {
+        if (opening.current[bot.id] === opened) delete opening.current[bot.id];
+        if (!h) return;
+        if (replaced.current) { h.close(); return; } // opened for a backend that has since been replaced
+        conns.current[bot.id] = h;
+        if (!appActive.current) h.background(true);
+        closeIfIdle(bot.id); // left meanwhile, and nothing else needs it
+      }, () => { if (opening.current[bot.id] === opened) delete opening.current[bot.id]; });
+    }
+    const h = await p;
+    if (replaced.current) throw new Error("The server settings changed while the chat was connecting; try again.");
+    return h ? conns.current[bot.id] ?? null : null;
+  }, [backend, conns, opening, replaced, closeIfIdle]);
+  /** Turn controls on the shared chat's connection, or the API-server client; the connection is held open meanwhile. */
+  const controls = useCallback(async <T,>(bot: Bot, f: (c: Pick<ChatClient, "approve" | "clarify" | "stop" | "steer">) => Promise<T>): Promise<T> => {
+    // Sent at once when the client is already known (an open connection, or no shared chat at all).
+    if (!backend?.openBotChat || bot.needsKey) return f(backend!.chat(bot));
+    holds.current[bot.id] = (holds.current[bot.id] ?? 0) + 1;
+    try { const h = await openShared(bot); return await f(h ?? backend.chat(bot)); }
+    finally { holds.current[bot.id]--; closeIfIdle(bot.id); }
+  }, [backend, openShared, closeIfIdle]);
   const runTurn = useCallback(async (bot: Bot, aid: string) => {
     if (!backend) return;
     const turnOf = () => chats()[bot.id]?.turns.find((t): t is AssistantTurn => t.id === aid && t.role === "assistant");
@@ -124,7 +220,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (active.current !== bot.id) setUnread((u) => ({ ...u, [bot.id]: (u[bot.id] ?? 0) + 1 }));
       if (a.status === "queued") void awaitQueuedReply(bot, aid);
     };
-    const fail = (e: any) => { patchTurn(bot.id, aid, (t) => reduce(t, { type: "done", status: "failed", error: String(e?.message ?? e) })); patchChat(bot.id, (c) => ({ ...c, busy: false })); };
+    const fail = (e: any) => { patchTurn(bot.id, aid, (t) => reduce(t, { type: "done", status: "failed", error: String(e?.message ?? e), ...(e?.code ? { code: String(e.code) } : {}) })); patchChat(bot.id, (c) => ({ ...c, busy: false })); };
+    // The shared Bot Chat: the turn goes over the chat's connection, and the reducer takes it from here.
+    let shared: BotChatHandle | null;
+    holds.current[bot.id] = (holds.current[bot.id] ?? 0) + 1;
+    try { shared = await openShared(bot); } catch (e) { fail(e); return; } finally { holds.current[bot.id]--; }
+    if (shared) { shared.send(aid, input, turnOf()?.key ?? newRunKey()); return; }
     const attempt = async (retried: boolean) => {
       const sid = (!retried && chats()[bot.id]?.sessionId) || (await backend.botChatSession(bot));
       patchChat(bot.id, (c) => ({ ...c, sessionId: sid }));
@@ -150,8 +251,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }, { key: turnOf()?.key });
     };
     try { await attempt(false); } catch (e: any) { fail(e); }
-  }, [backend, patchChat, patchTurn, cheer]);
-  const recoverFromHistory = useCallback(async (bot: Bot, sid: string, prompt: string): Promise<string | undefined> => { if (!backend) return undefined; try { return recoverReply(parseMessages(await backend.chat(bot).messages(sid)), prompt); } catch { return undefined; } }, [backend]);
+  }, [backend, patchChat, patchTurn, cheer, openShared]);
   const send = useCallback(async (bot: Bot, text: string, images: { uri: string; dataUrl: string }[] = [], files: { name: string; text: string }[] = []) => {
     if (!backend) return;
     const aid = nextId("a"); const at = Date.now();
@@ -170,26 +270,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
     patchTurn(bot.id, turnId, (x) => ({ ...initialTurn(turnId), at: x.at, prompt: x.prompt, attachments: x.attachments, key: retryReusesKey(x) && x.key ? x.key : newRunKey() }));
     await runTurn(bot, turnId);
   }, [patchTurn, runTurn]);
-  const syncChat = useCallback((bot: Bot) => syncChatState({ backend, bot, chats, patchChat, setPreview, touch }), [backend, patchChat]);
-  const appActive = useRef(true);
+  const syncChat = useCallback(async (bot: Bot) => {
+    const pending = opening.current[bot.id] as Promise<BotChatHandle | null> | undefined;
+    const shared = conns.current[bot.id] ?? (pending ? await pending.catch(() => null) : null);
+    return shared ? syncShared(bot) : syncChatState({ backend, bot, chats, patchChat, setPreview, touch });
+  }, [backend, patchChat, syncShared, conns, opening]);
   useEffect(() => {
     const sub = AppState.addEventListener?.("change", (st) => {
       const was = appActive.current; appActive.current = st === "active";
-      if (st !== "active") { flushDrafts(); Object.values(aborts.current).forEach((h) => h?.quiet?.(true)); return; }
+      if (st !== "active") { flushDrafts(); Object.values(aborts.current).forEach((h) => h?.quiet?.(true)); Object.values(conns.current).forEach((h) => h.background(true)); return; }
       if (was) return;
       Object.values(aborts.current).forEach((h) => { h?.quiet?.(false); h?.nudge?.(); });
+      // Foreground: a Bot Chat connection re-attaches and replays what it missed (or reloads history).
+      Object.values(conns.current).forEach((h) => h.background(false));
       const id = active.current; const bot = id ? bots.find((b) => b.id === id) : undefined;
-      if (bot) void syncChat(bot);
+      if (bot && !conns.current[bot.id]) void syncChat(bot);
     });
     return () => sub?.remove();
-  }, [bots, syncChat]);
+  }, [bots, syncChat, conns]);
   const awaitQueuedReply = useCallback((bot: Bot, aid: string) => waitForQueuedReply({ backend, bot, aid, chats, patchTurn, setPreview, cheer }), [backend, patchTurn, cheer]);
   const stop = useCallback(async (bot: Bot) => {
     const running = chats()[bot.id]?.turns.slice().reverse().find((t): t is AssistantTurn => t.role === "assistant" && t.status === "streaming" && !t.note);
     if (!running) return;
     try {
       if (!running.runId || !backend) throw new Error("No run identity is available yet");
-      await backend.chat(bot).stop(running.runId);
+      await controls(bot, (c) => c.stop(running.runId!));
       // Acknowledgement means stopping, not cancelled. Keep observing the server's final status.
       patchChat(bot.id, (x) => ({ ...x, error: undefined }));
       patchTurn(bot.id, running.id, (t) => ({ ...t, controlError: undefined }));
@@ -198,13 +303,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
       patchChat(bot.id, (x) => ({ ...x, error }));
       patchTurn(bot.id, running.id, (t) => ({ ...t, controlError: error }));
     }
-  }, [backend, patchChat, patchTurn]);
+  }, [backend, patchChat, patchTurn, controls]);
   const steer = useCallback(async (bot: Bot, text: string) => {
     const running = runningTurn(chats()[bot.id]?.turns ?? []);
     if (!backend || !running || !canSteer(running)) throw new Error("This reply can't take additions. Send it as a new message.");
-    await backend.chat(bot).steer(running.runId!, text);
+    await controls(bot, (c) => c.steer(running.runId!, text));
     patchTurn(bot.id, running.id, (t) => (t.role === "assistant" ? { ...t, steers: [...(t.steers ?? []), text] } : t));
-  }, [backend, patchTurn]);
+  }, [backend, patchTurn, controls]);
   const approve = useCallback(async (bot: Bot, turnId: string, choice: string, requestId?: string) => {
     // A notification knows the reply's first turn id; the card may sit on a later segment, so fall
     // back to the turn whose pending prompt matches the notification's request id.
@@ -215,29 +320,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (t) turnId = t.id;
     if (!backend || !t?.approval?.runId) throw new Error("This approval can't be answered from the phone yet.");
     const submitted = t.approval;
-    const client = backend.chat(bot);
-    if (submitted.kind === "clarify") {
-      if (!client.clarify) throw new Error("This server can't accept clarification answers from the phone yet.");
-      await client.clarify(submitted.runId!, submitted.requestId, submitted.generation, choice);
-    } else {
+    if (submitted.kind !== "clarify") {
       const offered = offeredChoices(submitted);
       if (!offered.includes(choice as ApprovalChoice)) {
         // Hermes refuses an unlisted choice (400 invalid_params), so don't send it at all.
         throw new Error(`This request can only be answered with ${offered.map((c) => CHOICE_LABELS[c]).join(" or ")}.`);
       }
-      await client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
     }
+    await controls(bot, async (client) => {
+      if (submitted.kind !== "clarify") return client.approve(submitted.runId!, submitted.requestId, submitted.generation, choice as ApprovalChoice);
+      if (!client.clarify) throw new Error("This server can't accept clarification answers from the phone yet.");
+      return client.clarify(submitted.runId!, submitted.requestId, submitted.generation, choice);
+    });
     dismissApproval?.(bot, submitted.requestId);
     patchTurn(bot.id, turnId, (x) => x.approval && x.approval.runId === submitted.runId
       && x.approval.requestId === submitted.requestId
       && x.approval.generation === submitted.generation
       && x.approval.kind === submitted.kind ? { ...x, approval: undefined } : x);
-  }, [backend, patchTurn]);
+  }, [backend, patchTurn, controls]);
   const newChat = useCallback(async (bot: Bot) => { if (!backend?.newBotChat) throw new Error("Starting a new chat isn't available here."); if (chats()[bot.id]?.busy) throw new Error("Wait for this reply to finish, or /stop it first."); await backend.newBotChat(bot);
     await loadChat(bot, true); }, [backend, loadChat]);
   const runCommand = useCallback(async (bot: Bot, command: string, profileWide: boolean) => { if (!backend?.runCommand) throw new CommandError({ kind: "no_bridge" }); const sid = chats()[bot.id]?.sessionId ?? (await backend.botChatSession(bot)); return backend.runCommand(bot, sid, command, profileWide); }, [backend]);
   const commandReply = useCallback((bot: Bot, typed: string, answer: string) => { const at = Date.now(); patchChat(bot.id, (c) => ({ ...c, turns: [...c.turns, { id: nextId("u"), role: "user", text: typed, at, local: true }, { ...initialTurn(nextId("a")), text: answer, status: "completed", at, local: true }] })); touch(bot.id, at); }, [patchChat]);
-  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary]);
+  const value = useMemo<Ctx>(() => ({ ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, setDraft, stop, approve, primaryId: primary, setPrimary, setActive: (id) => { active.current = id; if (id) setUnread((u) => ({ ...u, [id]: 0 })); Object.keys(conns.current).forEach(closeIfIdle); const b = id ? bots.find((x) => x.id === id) : undefined; if (b) void openShared(b).catch(() => {}); }, react: (id, emoji) => { setReactions((r) => { const n = { ...r }; if (emoji) n[id] = emoji; else delete n[id]; return n; }); if (emoji) { const owner = Object.entries(chats()).find(([, c]) => c.turns.some((t) => t.id === id)); if (owner) cheer(owner[0]); } }, save: async (c) => { await saveConfig(c); await Store.deleteItem(DEMO_KEY); setConfig(c); setDemoState(BUILD_DEMO); }, setDemo: async (on) => { on ? await Store.setItem(DEMO_KEY, "1") : await Store.deleteItem(DEMO_KEY); setDemoState(on || BUILD_DEMO); } }), [ready, demo, config, backend, bots, botsLoaded, botsError, reloadBots, loadChat, newChat, runCommand, commandReply, send, steer, retry, syncChat, stop, approve, cheer, primary, setPrimary, openShared, closeIfIdle, conns]);
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }
 export { parseMessages } from "./chat-model";
