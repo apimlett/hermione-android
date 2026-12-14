@@ -304,19 +304,22 @@ class Draft {
     const running = pending.filter((r) => r.status === "started").map((r) => r.admission_id);
     const waiting = new Set(pending.filter((r) => r.status !== "started" && r.status !== "completed" && r.status !== "terminal").map((r) => r.admission_id));
     if (fresh || gap) {
-      let stale = false;
       // Another surface's reply shown as running that no longer runs ended while nothing watched: end it
       // (history has its stored form). The phone's own turns end from their receipts (the connection asks).
-      for (const t of this.turns) if (isA(t) && t.mirrored && t.runId && t.status === "streaming" && !running.includes(t.runId) && !waiting.has(t.runId)) {
-        this.apply(t.runId, [{ type: "done", status: "completed" }], false); stale = true;
-      }
+      for (const t of this.turns) if (isA(t) && t.mirrored && t.runId && t.status === "streaming" && !running.includes(t.runId) && !waiting.has(t.runId))
+        this.apply(t.runId, [{ type: "done", status: "completed" }], false);
       for (const adm of running) {
         if (!this.anchor(adm)) { const row = this.sync.rows[adm]; if (!row || this.sync.ended.includes(adm)) continue; this.begin(adm, row); }
         if (this.sync.ended.includes(adm)) continue; // Hermes ended it; the pending rows just lag
         this.revive(adm); // Hermes runs it: an end the phone decided alone (a lost connection, a refusal) is over
         this.rebuild(adm, snap, backfill);
       }
-      if (gap || stale) this.effects.push({ type: "loadHistory" });
+      // Live frames start after this snapshot's last_sequence, and nothing before it is replayed (a fresh
+      // attach has no cursor; a gap couldn't be). A turn that ended before it, after the chat's last history
+      // read (the open's read races the attach), is only in history: read it again now, merged by id. That
+      // is Hermes's order for an attach without messages: attach, then page the transcript
+      // (gateway/session_controls.py, omit_messages).
+      this.effects.push({ type: "loadHistory" });
     }
     for (const t of this.turns) if (isA(t) && t.runId && t.status === "streaming" && this.anchor(t.runId)?.id === t.id) this.syncPrompts(t.runId);
   }

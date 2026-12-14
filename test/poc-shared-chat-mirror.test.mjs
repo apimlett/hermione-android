@@ -179,7 +179,7 @@ test('a dropped connection reconnects and replays what was missed exactly once',
   await pause();
   assert.equal(c.text('adm-net'), 'ABC');
   assert.equal(c.turns().filter(t => t.id === 'mu-adm-net').length, 1);
-  assert.ok(!c.effects.some(e => e.type === 'loadHistory'), 'a replayed gap needs no history reload');
+  assert.equal(c.effects.filter(e => e.type === 'loadHistory').length, 1, 'only the first attach reads history; a replayed gap needs none');
   c.conn.close();
 });
 

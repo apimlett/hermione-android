@@ -106,9 +106,11 @@ test('a frame that arrives without an admission id goes to the running turn of i
   assert.equal(c.find('a1').text, 'by generation');
 });
 
-test('reconnect with replay: replayed frames continue the turns, nothing is reloaded', () => {
+test('reconnect with replay: replayed frames continue the turns; only the first attach reads history', () => {
   const c = chat([...history]);
+  const reloads = () => c.effects.filter(e => e.type === 'loadHistory').length;
   c.attach({}, { fresh: true });
+  assert.equal(reloads(), 1, 'a fresh attach reads history once (a turn may have ended since the open\'s read)');
   c.info(c.row('adm-n'));
   c.frame('message.start', {}, st('adm-n')); c.frame('message.delta', { text: 'A' }, st('adm-n'));
   c.on({ type: 'status', status: 'reconnecting' });
@@ -117,7 +119,7 @@ test('reconnect with replay: replayed frames continue the turns, nothing is relo
   c.on({ type: 'status', status: 'live' });
   c.frame('message.delta', { text: 'C' }, st('adm-n'));
   assert.equal(c.find('m-adm-n').text, 'ABC');
-  assert.ok(!c.effects.some(e => e.type === 'loadHistory'));
+  assert.equal(reloads(), 1, 'the replayed re-attach reads nothing');
   assert.equal(c.turns().filter(t => t.id === 'mu-adm-n').length, 1);
 });
 

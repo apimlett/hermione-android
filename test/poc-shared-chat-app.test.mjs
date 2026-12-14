@@ -222,6 +222,25 @@ test('a send made before the first history load arrives still gets the scrollbac
   assert.ok(a.chats().b1.turns.some(t => t.text === 'early'));
 });
 
+test('a turn that ends between the open\'s history read and the connection\'s attach is read from history once attached', async () => {
+  let rows = [];
+  const a = app({ history: () => rows });
+  a.ctx.setActive(bot.id);
+  await a.ctx.loadChat(bot); // the open's read: the Desktop turn hasn't finished yet
+  assert.deepEqual(a.chats().b1.turns, []);
+  // It finishes before the attach is answered: its frames are at or below the snapshot's last_sequence
+  // (never replayed to a fresh attach) and the snapshot no longer lists it.
+  rows = [{ id: 1, role: 'user', content: 'from desktop', timestamp: 1 }, { id: 2, role: 'assistant', content: 'stored', timestamp: 2 }];
+  a.emit({ type: 'attached', snapshot: { session_id: 's1', pending: [], last_sequence: 9 }, fresh: true, gap: false });
+  await pause(20);
+  assert.deepEqual(a.chats().b1.turns.map(t => [t.id, t.text]), [['hb1:1', 'from desktop'], ['hb1:2', 'stored']]);
+  assert.equal(a.messages.length, 2, 'one more read, after the attach');
+  // A re-attach that replayed what it missed reads nothing more.
+  a.emit({ type: 'attached', snapshot: { session_id: 's1', pending: [], last_sequence: 9 }, fresh: false, gap: false });
+  await pause(20);
+  assert.equal(a.messages.length, 2);
+});
+
 /** React hooks that keep their state across renders and run changed effects with their cleanups (as React
  *  does on a re-render): the app can be rendered, given a new config (a settings save) and rendered again. */
 function hookRuntime(seed) {
