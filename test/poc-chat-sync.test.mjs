@@ -428,3 +428,45 @@ test('a turn its receipt ends with no stored result (nothing to show) reads its 
   assert.equal(d.find('a2').text, 'here');
   assert.ok(!d.effects.some(e => e.type === 'loadHistory'));
 });
+
+test('a Retry under a new key drops the old key: the first run, still going, never lands in the retried turn', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'deploy');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-1', status: 'started', execution_generation: 5 } });
+  c.on({ type: 'refused', reason: 'not_bot_chat', message: 'gone' }); // ended on the phone only
+  // Retry: only a lost connection reuses the key, so the turn starts over under a new one.
+  c.state = { ...c.state, turns: c.state.turns.map(t => t.id === 'a1' ? { id: 'a1', role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'deploy', key: 'k2' } : t) };
+  c.on({ type: 'submit', turnId: 'a1', key: 'k2' });
+  // The new connection attaches while Hermes still runs the first submission.
+  const ring = [{ type: 'message.start', session_id: 'S', payload: {}, seq: 1, ...st('adm-1', 5) }, { type: 'message.delta', session_id: 'S', payload: { text: 'first run' }, seq: 2, ...st('adm-1', 5) }];
+  c.attach({ last_sequence: 2, pending: [c.row('adm-1', { input_id: 'k1', execution_generation: 5, client: { kind: 'mobile' } })] }, { fresh: true, backfill: ring });
+  assert.deepEqual([c.find('a1').runId, c.find('a1').text], [undefined, ''], 'the retried turn waits for its own admission');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-2', status: 'started', execution_generation: 7 } });
+  c.frame('message.delta', { text: 'second run' }, st('adm-2', 7));
+  c.frame('message.delta', { text: ', more' }, st('adm-1', 5));
+  assert.deepEqual(c.turns().filter(t => t.runId === 'adm-2').map(t => [t.id, t.text]), [['a1', 'second run']], 'only its own run');
+  assert.equal(c.find('m-adm-1')?.text, 'first run, more', 'the first run shows apart, as the session has it');
+});
+
+test('a Retry under a new key of a reply\'s last segment: the first run, still going, stays in its own segments', () => {
+  const c = chat([...history]);
+  mine(c, 'a1', 'k1', 'deploy');
+  c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-1', status: 'started', execution_generation: 5 } });
+  c.frame('message.delta', { text: 'checking' }, st('adm-1', 5));
+  c.frame('tool.start', { name: 'terminal' }, st('adm-1', 5)); // seals 'checking' as a note; the reply goes on in a new segment
+  c.on({ type: 'refused', reason: 'not_bot_chat', message: 'gone' });
+  const last = c.turns().filter(t => t.runId === 'adm-1').at(-1).id;
+  assert.notEqual(last, 'a1');
+  // Retry acts on the failed (last) segment: it starts over under a new key; the note before it stays.
+  c.state = { ...c.state, turns: c.state.turns.map(t => t.id === last ? { id: last, role: 'assistant', text: '', steps: [], status: 'streaming', prompt: 'deploy', key: 'k2' } : t) };
+  c.on({ type: 'submit', turnId: last, key: 'k2' });
+  const ev = (seq, type, payload) => ({ type, session_id: 'S', payload, seq, ...st('adm-1', 5) });
+  const ring = [ev(1, 'message.start', {}), ev(2, 'message.delta', { text: 'checking' }), ev(3, 'tool.start', { name: 'terminal' }), ev(4, 'message.delta', { text: 'first run' })];
+  c.attach({ last_sequence: 4, pending: [c.row('adm-1', { input_id: 'k1', execution_generation: 5, client: { kind: 'mobile' } })] }, { fresh: true, backfill: ring });
+  assert.deepEqual([c.find(last).runId, c.find(last).text, c.find(last).status], [undefined, '', 'streaming'], 'the retried segment waits for its own admission');
+  c.on({ type: 'admitted', turnId: last, receipt: { admission_id: 'adm-2', status: 'started', execution_generation: 7 } });
+  c.frame('message.delta', { text: 'second run' }, st('adm-2', 7));
+  c.frame('message.delta', { text: ', more' }, st('adm-1', 5));
+  assert.deepEqual(c.turns().filter(t => t.runId === 'adm-2').map(t => [t.id, t.text]), [[last, 'second run']], 'only its own run');
+  assert.deepEqual(c.turns().filter(t => t.runId === 'adm-1').map(t => t.text), ['checking', 'first run, more'], 'the first run stays in its own segments');
+});

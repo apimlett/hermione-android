@@ -335,6 +335,8 @@ class Draft {
   }
 
   submit(turnId: string, key: string) {
+    // One key per turn: a Retry under a new key leaves the old submission (Hermes may still run it) to itself.
+    for (const [k, id] of Object.entries(this.sync.own)) if (id === turnId && k !== key) delete this.sync.own[k];
     this.sync.own[key] = turnId;
     const keys = Object.keys(this.sync.own);
     for (const k of keys.slice(0, Math.max(0, keys.length - REMEMBERED))) delete this.sync.own[k];
