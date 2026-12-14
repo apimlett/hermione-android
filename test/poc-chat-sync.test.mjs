@@ -470,3 +470,25 @@ test('a Retry under a new key of a reply\'s last segment: the first run, still g
   assert.deepEqual(c.turns().filter(t => t.runId === 'adm-2').map(t => [t.id, t.text]), [[last, 'second run']], 'only its own run');
   assert.deepEqual(c.turns().filter(t => t.runId === 'adm-1').map(t => t.text), ['checking', 'first run, more'], 'the first run stays in its own segments');
 });
+
+test('each outcome Hermes ends an admission with shows as what it is, from a receipt or a completion that names only the outcome', () => {
+  // persistence/authority/admissions.py AdmissionOutcome (a receipt reports `steering` as started).
+  const cases = { completed: 'completed', interrupted: 'cancelled', cancelled: 'cancelled', failed: 'failed', rejected: 'failed', steered: 'completed', 'not-known-yet': 'unknown' };
+  for (const [outcome, status] of Object.entries(cases)) {
+    // The receipt (an attach after a drop, or a resubmitted key).
+    const c = chat([...history]);
+    mine(c, 'a1', 'k1', 'task');
+    c.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'queued' } });
+    c.on({ type: 'receipt', admissionId: 'adm-p', receipt: { admission_id: 'adm-p', status: 'terminal', outcome, ...(outcome === 'completed' ? { result: { final_response: 'done' } } : {}) } });
+    assert.equal(c.find('a1').status, status, `receipt: ${outcome}`);
+    // The completion Hermes publishes for a queued admission it cancels or steers names only the outcome.
+    const d = chat([...history]);
+    mine(d, 'a1', 'k1', 'task');
+    d.on({ type: 'admitted', turnId: 'a1', receipt: { admission_id: 'adm-p', status: 'queued' } });
+    d.frame('message.complete', { text: '', content: '', admission_id: 'adm-p', outcome }, { admission_id: 'adm-p' });
+    assert.equal(d.find('a1').status, status, `completion: ${outcome}`);
+    if (outcome === 'rejected') assert.match(c.find('a1').error, /rejected/);
+    if (outcome === 'steered') assert.match(d.find('a1').text, /added to the reply that was already running/i, 'not an empty reply');
+    if (status === 'unknown') assert.equal(c.find('a1').errorCode, 'unknown_execution', 'never retried blindly');
+  }
+});

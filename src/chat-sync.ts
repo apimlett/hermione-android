@@ -81,8 +81,10 @@ export function gatewayActions(ev: any, admission: string | undefined): TurnActi
     case "approval.cancelled":
       return (Array.isArray(p.request_ids) ? p.request_ids : []).filter((id: unknown) => typeof id === "string").map((id: string) => ({ type: "settled", requestId: id, generation: gen }));
     case "message.complete": {
-      const status = String(p.status ?? "complete");
       const text = typeof p.text === "string" ? p.text : "";
+      // A queued admission Hermes cancels or steers completes with its outcome only (no status).
+      if (typeof p.status !== "string" && typeof p.outcome === "string") return outcomeActions(p.outcome, text);
+      const status = String(p.status ?? "complete");
       if (status === "complete") return [...(text ? [{ type: "final", text } as TurnAction] : []), { type: "done", status: "completed" }];
       if (status === "interrupted") return [{ type: "done", status: "cancelled" }];
       return [{ type: "done", status: "failed", error: String(p.error ?? p.failure_reason ?? "the turn failed") }];
@@ -91,16 +93,29 @@ export function gatewayActions(ev: any, admission: string | undefined): TurnActi
   }
 }
 
+const STEERED = "Added to the reply that was already running.";
+/** How an admission Hermes ended shows, by its terminal outcome (persistence/authority/admissions.py
+ *  AdmissionOutcome; a receipt reports `steering` as started). One the app doesn't know is never shown as
+ *  a reply, or retried blindly. */
+function outcomeActions(outcome: string, text: string): TurnAction[] {
+  switch (outcome) {
+    case "completed": return [...(text ? [{ type: "final", text } as TurnAction] : []), { type: "done", status: "completed" }];
+    case "interrupted": case "cancelled": return [{ type: "done", status: "cancelled" }];
+    case "failed": return [{ type: "done", status: "failed", error: "the turn failed" }];
+    case "rejected": return [{ type: "done", status: "failed", error: "Hermes didn't take this message (rejected)." }];
+    // Its text went into the turn that was running (another surface steered the queued message there).
+    case "steered": return [{ type: "final", text: STEERED }, { type: "done", status: "completed" }];
+    default: return [{ type: "done", status: "unknown", code: "unknown_execution",
+      error: `Hermes ended this turn as "${outcome}", which this app doesn't know. Check it on Hermes before sending it again.` }];
+  }
+}
+
 /** A prompt.receipt (or prompt.submit) answer -> how the turn ended, if it has. */
 export function receiptActions(receipt: any): TurnAction[] {
   if (receipt?.status === "unknown") return [{ type: "done", status: "unknown", code: "unknown_execution",
     error: "Recovery required: Hermes lost track of this turn. It may have done work. Resolve it on Hermes before sending more; don't retry it blindly." }];
   if (receipt?.status !== "terminal") return [];
-  const outcome = String(receipt.outcome ?? "");
-  const text = typeof receipt.result?.final_response === "string" ? receipt.result.final_response : "";
-  if (/interrupt|cancel/.test(outcome)) return [{ type: "done", status: "cancelled" }];
-  if (/fail|error/.test(outcome)) return [{ type: "done", status: "failed", error: `the turn ${outcome}` }];
-  return [...(text ? [{ type: "final", text } as TurnAction] : []), { type: "done", status: "completed" }];
+  return outcomeActions(String(receipt.outcome ?? ""), typeof receipt.result?.final_response === "string" ? receipt.result.final_response : "");
 }
 
 // The CLI's surface names (hermes_cli/gateway_tools_notify.py _SURFACE_NAMES): product names, untranslated.
@@ -370,10 +385,10 @@ class Draft {
     // Hermes still knows the turn: an end the phone decided alone gives way to what the receipt says.
     if (["started", "terminal", "unknown"].includes(receipt?.status)) this.revive(adm);
     if (typeof receipt?.execution_generation === "number") this.sync.gens[adm] = receipt.execution_generation;
-    const settles = this.running(adm), actions = receiptActions(receipt);
-    this.apply(adm, actions);
+    const settles = this.running(adm);
+    this.apply(adm, receiptActions(receipt));
     // Completed with no stored result (none saved, or no longer kept): its reply is in history.
-    if (settles && !receipt?.result && actions.some((a) => a.type === "done" && a.status === "completed")) this.effects.push({ type: "loadHistory" });
+    if (settles && receipt?.status === "terminal" && receipt.outcome === "completed" && !receipt.result) this.effects.push({ type: "loadHistory" });
   }
   status(status: ConnStatus) {
     this.sync.conn = status;
