@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 execSync('./node_modules/.bin/esbuild src/gateway-chat.ts --bundle --format=esm --platform=node --alias:expo/fetch=./test/fetch-shim.mjs --outfile=node_modules/.cache/poc-shared-chat/gateway-chat.mjs --log-level=error');
-const { GatewayChatClient, gatewayActions, botChatSocketUrl } = await import('../node_modules/.cache/poc-shared-chat/gateway-chat.mjs');
+const { GatewayChatClient, gatewayActions, botChatSocketUrl, attachBotChat } = await import('../node_modules/.cache/poc-shared-chat/gateway-chat.mjs');
 const pause = (ms = 15) => new Promise(r => setTimeout(r, ms));
 const BOT = 'local-botchat-1';
 const KEY = 'bridge-key-' + 'z'.repeat(32);
@@ -351,6 +351,16 @@ test('a transient JSON-RPC error during a turn reconnects instead of failing the
   gw.sockets[0].drop();
   await pause(80);
   assert.equal(actions.find(a => a.type === 'done')?.status, 'completed');
+});
+
+test('a re-attach whose resume lands on a new segment (first compaction: old tip == root) counts as moved', async () => {
+  const { attachBotChat } = await import('../node_modules/.cache/poc-shared-chat/gateway-chat.mjs');
+  const sock = { request: async (method) => method === 'session.events.since'
+    ? { events: [], snapshot_required: false, replay_epoch: 'e1', latest_seq: 3 }
+    : { session_id: 'seg-1', replay_epoch: 'e2', last_sequence: 0, pending: [], prompts: [] } };
+  const r = await attachBotChat(sock, {}, { root: 'root-0', tip: 'root-0' }, { lastSeq: 3, epoch: 'e1' });
+  assert.equal(r.moved, true);
+  assert.deepEqual(r.ids, { root: 'root-0', tip: 'seg-1' });
 });
 
 test('a turn that finished while disconnected ends from its receipt; an unknown one is never replayed', async () => {

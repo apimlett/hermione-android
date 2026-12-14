@@ -66,6 +66,8 @@ export class LiveBackend implements Backend {
       // (Hermes resolves it to the tip on resume), a cached segment id goes stale.
       p = bridge.botChat(b.profile).then((r) => r.id || r.session_id, (e) => {
         if (e instanceof BridgeError && e.status === 404 && (e.code === "not_found" || e.code === "shared_chat_disabled")) return null;
+        // A profile outside the bridge's mobile scope (the built-in default bot, say) has no shared chat.
+        if (e instanceof BridgeError && e.status === 403 && e.code === "profile_denied") return null;
         throw e;
       });
       this.shared.set(b.profile, p);

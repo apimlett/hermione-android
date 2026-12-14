@@ -183,13 +183,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const mirrors = useRef<Record<string, MirrorHandle>>({});
   const mirrorWanted = useRef<string | null>(null);
   const resyncAfterTurn = useRef<Record<string, boolean>>({});
-  const resyncChat = useCallback(async (bot: Bot) => {
+  const resyncChat = useCallback(async (bot: Bot, tries = 3): Promise<void> => {
     if (!backend) return;
     if (chats()[bot.id]?.busy) { resyncAfterTurn.current[bot.id] = true; return; } // after the phone's own turn
     try {
       const c = chats()[bot.id];
       const sid = c?.sessionId ?? (await backend.botChatSession(bot));
       const { history, turns } = loadTurns(await backend.chat(bot).messages(sid), c?.turns ?? [], bot.id);
+      // The chat changed while history was read (a mirrored turn ended, say): this read may predate it.
+      if (chats()[bot.id]?.turns !== c?.turns && !chats()[bot.id]?.busy) {
+        if (tries > 1) void resyncChat(bot, tries - 1);
+        return;
+      }
       patchChat(bot.id, (x) => (x.busy ? x : { ...x, turns: mergeHistory(turns, x.turns) }));
       const last = history[history.length - 1];
       if (last) { setPreview((p) => ({ ...p, [bot.id]: previewOf(last) })); if (last.at) touch(bot.id, last.at); }

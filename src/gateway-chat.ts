@@ -144,6 +144,9 @@ export async function attachBotChat(sock: GatewaySocket, o: SharedChatOptions, i
     }
   }
   const tip = typeof snap?.session_id === "string" ? snap.session_id : ids?.tip;
+  // Resumed onto another segment than the one the replay was asked for (a first compaction keeps the
+  // old tip, the root, in scope): that replay's frames are the old segment's, so it's a move.
+  if (cursor && ids && tip && tip !== ids.tip) moved = true;
   return { snap, since, moved, ids: tip ? { root: ids?.root ?? tip, tip } : null };
 }
 

@@ -19,6 +19,7 @@ beforeEach(() => {
     calls.push(`${method} ${u.pathname}${u.search}`);
     if (u.pathname.startsWith('/bridge/v1/profiles/mobile-demo/bot-chat')) {
       if (mode === 'old') return json(404, { error: { code: 'not_found', message: 'No such bridge endpoint.' } });
+      if (mode === 'denied') return json(403, { error: { code: 'profile_denied', message: 'This profile is outside the mobile bridge scope.' } });
       if (mode === 'off') return json(404, { error: { code: 'shared_chat_disabled', message: 'off' } });
       if (mode === 'missing') return json(404, { error: { code: 'bot_chat_missing', message: 'This profile has no Bot Chat yet.' } });
       if (mode === 'down') return json(503, { error: { code: 'chat_unavailable', message: "Hermes's gateway isn't running." } });
@@ -96,6 +97,14 @@ test('after a compaction the Bot Chat\'s current segment is refused too (Topics 
   await be.botChatSession(bot);
   await assert.rejects(be.updateSession(bot, `${BOT_ID}-segment-3`, { archived: true }), /canonical Bot Chat/);
   assert.ok(!calls.some(c => c.startsWith('PATCH')), 'no PATCH reached the server');
+});
+
+test('a profile outside the bridge scope (403 profile_denied) chats through the API server, not an error', async () => {
+  mode = 'denied';
+  const be = backend();
+  const sid = await be.botChatSession(bot);
+  assert.notEqual(sid, BOT_ID);
+  assert.ok(calls.some(c => c.startsWith('GET /p/mobile-demo/api/sessions')), 'the API server session path was used');
 });
 
 test('the cached Bot Chat id is its stable root; one the relay refuses is dropped and looked up again', async () => {
